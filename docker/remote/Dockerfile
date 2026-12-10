@@ -28,6 +28,8 @@ RUN groupadd --gid 10001 chronos \
     && chown 10001:10001 /data
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=model /opt/models/ruri-v3-310m /opt/models/ruri-v3-310m
+# REMOTE_CREDENTIALS_FILE is the path of a hash-only registry, not a secret value.
+#trivy:ignore:DS-0031
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

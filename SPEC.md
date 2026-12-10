@@ -1452,9 +1452,13 @@ class PolicyHook(Protocol):
 
 ---
 
-## 11. プロジェクト構成
+<a id="11-プロジェクト構成"></a>
 
-**💡 ChronosGate 分離について**: ツール実行前の安全評価 Gateway は ChronosGraph 本体から分離され、独立リポジトリ ChronosGate として提供されます。ChronosGraph は `context_store` と共有プリミティブ `chronos_shared` を保持し、ChronosGate へ直接依存しません。
+## 11. Repository layout
+
+**ChronosGate separation:** The pre-execution safety evaluation gateway is
+a separate ChronosGate repository. ChronosGraph retains context_store and
+shared primitives chronos_shared, without directly depending on ChronosGate.
 
 ```text
 context-store-mcp/
@@ -1462,17 +1466,17 @@ context-store-mcp/
 ├── docker-compose.yml
 ├── docker/remote/                # Remote pilot build and reference Compose
 ├── .env.example
-├── SPEC.md                        # 本ドキュメント
+├── SPEC.md                        # This specification
 │
 ├── supabase/
-│   └── migrations/                # Supabase 管理の SQL マイグレーションファイル（supabase CLI を使用）
+│   └── migrations/                # Supabase-managed SQL migrations (Supabase CLI)
 │
 ├── src/
 │   ├── context_store/
 │   │   ├── __init__.py
-│   │   ├── server.py              # FastMCP サーバー（エントリーポイント）
-│   │   ├── orchestrator.py        # パイプラインの統合・調整
-│   │   ├── config.py              # pydantic-settings 設定
+│   │   ├── server.py              # FastMCP server (local entry point)
+│   │   ├── orchestrator.py        # Pipeline coordination
+│   │   ├── config.py              # pydantic-settings configuration
 │   │   ├── remote/               # Opt-in remote runtime, auth, limits, backup
 │   │   │
 │   │   ├── ingestion/             # Ingestion Pipeline
@@ -1480,7 +1484,7 @@ context-store-mcp/
 │   │   │   ├── pipeline.py
 │   │   │   ├── adapters.py        # ConversationAdapter / ManualAdapter / URLAdapter
 │   │   │   ├── chunker.py
-│   │   │   ├── classifier.py      # 記憶種別の自動分類
+│   │   │   ├── classifier.py      # Automatic memory-type classification
 │   │   │   ├── deduplicator.py
 │   │   │   └── graph_linker.py
 │   │   │
@@ -1505,10 +1509,10 @@ context-store-mcp/
 │   │   ├── storage/               # Storage Layer
 │   │   │   ├── __init__.py
 │   │   │   ├── protocols.py
-│   │   │   ├── factory.py            # ストレージ選択ファクトリ
+│   │   │   ├── factory.py            # Storage selection factory
 │   │   │   ├── postgres.py
-│   │   │   ├── sqlite.py             # ライトウェイト版 (sqlite-vec + FTS5)
-│   │   │   ├── sqlite_graph.py       # SQLite ローカルグラフ (再帰的 CTE)
+│   │   │   ├── sqlite.py             # Lightweight (sqlite-vec + FTS5)
+│   │   │   ├── sqlite_graph.py       # SQLite local graph (recursive CTE)
 │   │   │   ├── neo4j.py
 │   │   │   ├── redis.py
 │   │   │   └── inmemory.py           # InMemory Cache Adapter
@@ -1521,13 +1525,13 @@ context-store-mcp/
 │   │   │   ├── litellm.py
 │   │   │   └── custom_api.py
 │   │   │
-│   │   ├── models/                # データモデル
+│   │   ├── models/                # Data models
 │   │   │   ├── __init__.py
 │   │   │   ├── memory.py
 │   │   │   ├── search.py
 │   │   │   └── graph.py
 │   │   │
-│   │   └── extensions/            # RL 拡張ポイント
+│   │   └── extensions/            # RL extension points
 │   │       ├── __init__.py
 │   │       ├── protocols.py
 │   │       └── noop.py
@@ -1539,13 +1543,13 @@ context-store-mcp/
 │
 ├── frontend/                      # Dashboard Web UI (React + Vite)
 │   ├── src/
-│   │   ├── api/                   # API クライアント（stats/graph/logs/websocket）
-│   │   ├── stores/                # Zustand ストア（statsStore/graphStore/logStore）
-│   │   ├── pages/                 # ページ（Dashboard/NetworkView/LogExplorer/Settings）
-│   │   ├── components/            # 共有コンポーネント（layout/common）
-│   │   ├── types/                 # TypeScript 型定義
-│   │   └── utils/                 # ユーティリティ（apiUtils/logUtils）
-│   ├── e2e/                       # Playwright E2E テスト
+│   │   ├── api/                   # API client (stats/graph/logs/websocket)
+│   │   ├── stores/                # Zustand stores (statsStore/graphStore/logStore)
+│   │   ├── pages/                 # Pages (Dashboard/NetworkView/LogExplorer/Settings)
+│   │   ├── components/            # Shared components (layout/common)
+│   │   ├── types/                 # TypeScript types
+│   │   └── utils/                 # Utilities (apiUtils/logUtils)
+│   ├── e2e/                       # Playwright E2E tests
 │   └── playwright.config.ts
 │
 ├── tests/
@@ -1562,31 +1566,39 @@ context-store-mcp/
 
 ---
 
-## 12. 環境変数
+<a id="12-環境変数"></a>
+
+## 12. Environment variables
+
+The following illustrates the existing configuration groups. It is not a
+complete reference or a set of default values (for example, openai below is
+an example provider choice). [docs/configuration.md](docs/configuration.md)
+owns current setting defaults and constraints; .env.example is the input
+template. Do not enable the remote service through a local stdio template.
 
 ```bash
 # === Storage Backend ===
 STORAGE_BACKEND=sqlite              # sqlite | postgres | supabase
-GRAPH_ENABLED=false                 # true | false (Neo4j の有効化)
+GRAPH_ENABLED=false                 # true | false (Enable graph)
 CACHE_BACKEND=inmemory              # inmemory | redis
-SQLITE_DB_PATH=~/.context-store/memories.db  # sqlite の場合
+SQLITE_DB_PATH=~/.context-store/memories.db  # For SQLite
 
-# === PostgreSQL (STORAGE_BACKEND=postgres の場合) ===
+# === PostgreSQL (STORAGE_BACKEND=postgres) ===
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
 POSTGRES_DB=context_store
 POSTGRES_USER=context_store
 POSTGRES_PASSWORD=<secret>
 POSTGRES_SSL=false
-POSTGRES_SSL_NO_VERIFY=false   # true で証明書検証をスキップ (Supabase 等)
-POSTGRES_STATEMENT_CACHE_SIZE=256  # 0 で prepared statement キャッシュ無効化 (pgBouncer)
+POSTGRES_SSL_NO_VERIFY=false   # true skips certificate verification (unsafe except approved cases)
+POSTGRES_STATEMENT_CACHE_SIZE=256  # 0 disables prepared statement cache (pgBouncer)
 
-# === Supabase (STORAGE_BACKEND=supabase の場合) ===
+# === Supabase (STORAGE_BACKEND=supabase) ===
 SUPABASE_URL=https://xxxxx.supabase.co
 SUPABASE_KEY=<secret>
-SUPABASE_REQUEST_TIMEOUT_SECONDS=10.0   # Supabase Data API呼び出しのタイムアウト秒数
+SUPABASE_REQUEST_TIMEOUT_SECONDS=10.0   # Supabase Data API timeout in seconds
 
-# === Neo4j (GRAPH_ENABLED=true の場合) ===
+# === Neo4j (GRAPH_ENABLED=true) ===
 NEO4J_URI=bolt://localhost:7687
 NEO4J_USER=neo4j
 NEO4J_PASSWORD=<secret>
@@ -1599,15 +1611,15 @@ OUTBOX_MAX_RETRIES=10
 OUTBOX_BACKOFF_BASE_SECONDS=1.0
 OUTBOX_BACKOFF_MAX_SECONDS=60.0
 
-# === Redis (CACHE_BACKEND=redis の場合) ===
+# === Redis (CACHE_BACKEND=redis) ===
 REDIS_URL=redis://localhost:6379
 
 # === Embedding ===
 EMBEDDING_PROVIDER=openai           # openai | local-model | litellm | custom-api
-OPENAI_API_KEY=sk-...               # openai の場合
-LOCAL_MODEL_NAME=cl-nagoya/ruri-v3-310m  # local-model の場合
-LITELLM_API_BASE=http://localhost:4000   # litellm の場合
-CUSTOM_API_ENDPOINT=http://...           # custom-api の場合
+OPENAI_API_KEY=sk-...               # For OpenAI
+LOCAL_MODEL_NAME=cl-nagoya/ruri-v3-310m  # For local model
+LITELLM_API_BASE=http://localhost:4000   # For LiteLLM
+CUSTOM_API_ENDPOINT=http://...           # For custom API
 
 # === Lifecycle ===
 DECAY_HALF_LIFE_DAYS=30
@@ -1630,75 +1642,100 @@ GRAPH_MAX_LOGICAL_DEPTH=5
 GRAPH_MAX_PHYSICAL_HOPS=50
 GRAPH_TRAVERSAL_TIMEOUT_SECONDS=2.0
 SQLITE_MAX_CONCURRENT_CONNECTIONS=5
-SQLITE_MAX_QUEUED_REQUESTS=20        # セマフォ取得待ちの最大キュー数 (超過時は即時拒否)
-SQLITE_ACQUIRE_TIMEOUT=2.0           # seconds (セマフォ取得待ちタイムアウト)
+SQLITE_MAX_QUEUED_REQUESTS=20        # Maximum queued semaphore waiters; reject excess immediately
+SQLITE_ACQUIRE_TIMEOUT=2.0           # seconds (Semaphore acquisition timeout)
 
 # === Remote MCP (shared Settings validate values in stdio too) ===
 # See docs/configuration.md §14; leave unset for stdio. Invalid types/ranges can break startup.
-REMOTE_ENABLED=false                 # true で context-store-remote の起動を許可
+REMOTE_ENABLED=false                 # true enables context-store-remote
 REMOTE_HOST=127.0.0.1
 REMOTE_PORT=8765
 REMOTE_PATH=/mcp
-REMOTE_CREDENTIALS_FILE=             # 読み取り専用ディレクトリマウント内の registry.json
-REMOTE_ALLOWED_HOSTS=                # 必須。カンマ区切り (例: 127.0.0.1:*,localhost:*)
-REMOTE_ALLOWED_ORIGINS=              # カンマ区切り。空なら Origin 付き要求を拒否
-REMOTE_MAX_CONCURRENT_REQUESTS=8     # 超過時はツールエラー busy
-REMOTE_REQUEST_TIMEOUT_SECONDS=30    # 超過時はツールエラー timeout (保存結果は不定)
+REMOTE_CREDENTIALS_FILE=             # registry.json in read-only directory mount
+REMOTE_ALLOWED_HOSTS=                # Required, comma-separated (e.g. 127.0.0.1:*,localhost:*)
+REMOTE_ALLOWED_ORIGINS=              # Comma-separated; empty rejects requests with Origin
+REMOTE_MAX_CONCURRENT_REQUESTS=8     # Excess returns tool error busy
+REMOTE_REQUEST_TIMEOUT_SECONDS=30    # Excess returns timeout (save outcome unknown)
 REMOTE_MAX_REQUEST_BODY_BYTES=262144
-REMOTE_SHUTDOWN_GRACE_SECONDS=50     # 停止時の総予算。REQUEST_TIMEOUT + 8 以上
-REMOTE_MODEL_REVISION=               # 必須。モデルマニフェストの revision と一致すること
+REMOTE_SHUTDOWN_GRACE_SECONDS=50     # Total shutdown budget; at least REQUEST_TIMEOUT + 8
+REMOTE_MODEL_REVISION=               # Required; must match model manifest revision
 ```
 
 ---
 
-## 13. パフォーマンス目標
+<a id="13-パフォーマンス目標"></a>
 
-| メトリクス | 目標値 |
-|---|---|
-| 検索レイテンシ（P95） | < 2,000 ms |
-| 記憶保存レイテンシ | < 1,000 ms |
-| MCP サーバー起動（ハンドシェイク） | < 500 ms |
-| 対応記憶数 | 100,000+ |
+## 13. Performance targets
 
-### 13.1 パフォーマンス最適化仕様 (Phase 1 実装完了)
+| Metric | Target |
+| --- | --- |
+| Search latency (P95) | < 2,000 ms |
+| Memory save latency | < 1,000 ms |
+| MCP server startup (handshake) | < 500 ms |
+| Supported memory count | 100,000+ |
 
-リモートDB（Supabase Data API）使用時のp95レイテンシおよびタイムアウト頻度を大幅に削減するため、以下の最適化が実装されています。
+These are design targets, not measurements or guarantees for the remote
+pilot's process startup.
 
-1. **Supabase 射影最適化（ペイロード削減）**
-   - **`vector_search_brief` RPC の導入**: ベクトル検索（`vector_search`）時、768次元の `embedding` カラム（1レコードあたり約10KBのJSON表現）の転送コストを排除するため、`embedding` カラムを除外した結果を返す専用RPC `vector_search_brief` を呼び出す。
-   - **SELECT 射影の制限**: `get_memory`, `get_memories_batch`, `keyword_search`, `list_by_filter` の読込系クエリについて、`select("*")` を廃止し、`embedding` カラムを除外した `_MEMORY_BRIEF_COLUMNS` 射影を強制。これにより、検索結果返却時のHTTPS通信ペイロードが劇的に削減されます。
+<a id="131-パフォーマンス最適化仕様-phase-1-実装完了"></a>
 
-2. **N+1クエリ問題の解消（アクセス数の一括更新）**
-   - **`increment_memory_access_counts` RPC / メソッド of StorageAdapter の追加**: 検索結果として返された複数のメモリに対するアクセスカウント更新（N回のHTTPS呼び出し）を廃止し、UUIDの配列を受け取って1回のクエリで一括更新するバルクAPIを新設。
-   - Postgresアダプターは `WHERE id = ANY($1::uuid[])`、SQLiteアダプターはプレースホルダー上限を考慮した `chunk_size = 997` でのバッチ処理により一括更新を保証。後処理層 `PostProcessor` では本バルクAPIへ一本化。
+### 13.1 Performance optimization specification (Phase 1 implemented)
 
-3. **インジェストパイプラインの事前バッチ埋め込み化**
-   - **ユニークチャンクの重複排除と事前一括埋め込み**: インジェスト対象のテキストをチャンク分割した後、`_compute_memo_key` に基づいてユニークなチャンクを特定（重複排除）。これらを1回の `embed_batch` で一括して埋め込みベクトルに変換し、各チャンクコア処理（`_process_chunk`）にパイプライン伝播させる。
-   - トランザクション開始前の一括埋め込み生成を徹底し、SQLite等のロック競合を防ぐとともに、無駄な個別 HTTP/推論レイテンシを削減。
+The following optimizations were implemented to substantially reduce p95
+latency and timeouts with remote databases (Supabase Data API).
 
-4. **ローカル埋め込みスレッドプールの長寿命化とライフサイクル統合**
-   - **ThreadPoolExecutor の再利用**: `LocalModelEmbeddingProvider` の `ThreadPoolExecutor` を `__init__` で一度だけ生成して使い回す。これにより、呼び出しのたびに発生していたスレッドプール生成のオーバーヘッドをゼロに抑える。
-   - **Orchestrator の `dispose` カスケード**: プロセス終了時やエラー時のスレッドリークを防止するため、Orchestrator のシャットダウンシーケンスで `IngestionPipeline` および `EmbeddingProvider.close()` が確実に呼ばれ、スレッドプールが `shutdown` されるライフサイクル管理を実装。
-
-5. **二重スタートアッププローブのキャッシュ排除**
-   - **get_vector_dimension の結果キャッシュ**: 起動時に Orchestrator が行うベクトル次元チェック時の二重のデータベース問い合わせを防止するため、`SupabaseStorageAdapter.get_vector_dimension()` の初回実行結果をメンバ変数にキャッシュし、2回目以降のHTTPSラウンドトリップを即座にショートサーキットする。
-
-6. **クライアントレベルのタイムアウト制御**
-   - **`supabase_request_timeout_seconds` 設定の追加**: Supabase AsyncClientOptions に対して `postgrest_client_timeout` を明示的に設定可能とし、接続ハング時の速やかなフェイルファストと Exponential Backoff リトライを保証。
+1. **Supabase projection optimization (payload reduction)**
+   - Introduce vector_search_brief RPC: avoid transferring the 768-dimensional
+     embedding column (about 10 KB JSON per record) during vector_search.
+   - For get_memory, get_memories_batch, keyword_search and list_by_filter,
+     replace select("*") with _MEMORY_BRIEF_COLUMNS projection excluding
+     embedding. This substantially reduces HTTPS response payloads.
+2. **Remove N+1 access-count updates**
+   - Introduce increment_memory_access_counts RPC / StorageAdapter method
+     accepting a UUID array and updating it in one bulk query instead of N
+     HTTPS calls.
+   - PostgreSQL uses WHERE id = ANY($1::uuid[]); SQLite batches with
+     chunk_size = 997 to respect placeholder limits. PostProcessor uses the
+     bulk API exclusively.
+3. **Pre-batched ingestion embeddings**
+   - Identify unique chunks by _compute_memo_key after splitting, embed them
+     together in one embed_batch and propagate vectors into _process_chunk.
+   - Complete embedding before transactions to prevent SQLite and other lock
+     contention and reduce redundant individual HTTP/inference latency.
+4. **Long-lived local embedding thread pool and lifecycle**
+   - Create LocalModelEmbeddingProvider ThreadPoolExecutor once in __init__
+     and reuse it to eliminate per-call pool-creation overhead.
+   - Orchestrator dispose cascade calls IngestionPipeline and
+     EmbeddingProvider.close() during shutdown, ensuring pool shutdown and
+     preventing thread leaks on exit/error.
+5. **Eliminate duplicate startup probes**
+   - Cache the first SupabaseStorageAdapter.get_vector_dimension() result
+     in an instance field so later Orchestrator dimension checks avoid
+     redundant HTTPS round trips.
+6. **Client-level timeout**
+   - supabase_request_timeout_seconds configures postgrest_client_timeout
+     in Supabase AsyncClientOptions, ensuring prompt failure on hung
+     connections and exponential-backoff retries.
 
 ---
 
 ## 14. Dashboard Web UI
 
-> **実装状態**: 実装済み（2026-04-14 完了）
+> Implementation status: implemented (completed 2026-04-14).
 
-### 14.1 概要
+<a id="141-概要"></a>
 
-MCP サーバーとは独立した Read-Only 可視化ダッシュボード。記憶グラフの可視化・リアルタイムイベント監視・システム状態把握を Web UI で提供する。
+### 14.1 Overview
 
-**プロセス分離**: `python -m context_store.dashboard.api_server` で起動。既存 MCP サーバー（`context_store`）には影響なし。
+Independent read-only visualization dashboard for memory graphs, real-time
+events and system status.
 
-### 14.2 アーキテクチャ
+Process isolation: launch with `python -m context_store.dashboard.api_server`
+(using uv per AGENTS.md). It does not affect the existing MCP server.
+
+<a id="142-アーキテクチャ"></a>
+
+### 14.2 Architecture
 
 ```text
 ┌──────────────────┐     HTTP/WS      ┌─────────────────────────┐
@@ -1715,97 +1752,129 @@ MCP サーバーとは独立した Read-Only 可視化ダッシュボード。�
                               └────────────┘     └────────────────┘
 ```
 
-**CQRS 設計方針**: Orchestrator を経由せず、`create_storage(settings, read_only=True)` で StorageAdapter と GraphAdapter を直接取得する。Dashboard 用検索経路では必要に応じて RetrievalPipeline と EmbeddingProvider を初期化するが、IngestionPipeline は初期化しない。
+**CQRS:** Obtain StorageAdapter and GraphAdapter directly using
+`create_storage(settings, read_only=True)`, bypassing Orchestrator. The
+dashboard search path initializes RetrievalPipeline and EmbeddingProvider
+as needed, but not IngestionPipeline.
 
-**Read-Only 保証**:
-- SQLite: `file:{path}?mode=ro` URI モードで接続（OS レベルで書き込み不可）
-- Neo4j: `default_access_mode=READ_ACCESS` セッションのみ発行
-- PostgreSQL / Supabase: read-only StorageAdapter は未実装のため、Dashboard 起動時は限定機能用の `ReadOnlyNoOpStorageAdapter` にフォールバックする。
+**Read-only guarantees:**
 
-**セキュリティ（二層）**:
-1. Docker ポートフォワード: `127.0.0.1:8000:8000` でホスト外アクセスを遮断
-2. アプリケーション層: `TrustedHostMiddleware` で `localhost` / `127.0.0.1` 以外を拒否
+- SQLite: connect using file:{path}?mode=ro URI mode, prohibiting writes at OS level.
+- Neo4j: issue only default_access_mode=READ_ACCESS sessions.
+- PostgreSQL/Supabase: read-only StorageAdapter is unimplemented; dashboard
+  startup falls back to ReadOnlyNoOpStorageAdapter for limited functionality.
 
-**DB 未初期化時のフェイルファスト**: MCP サーバーが一度も起動していない場合、Lifespan 内で `create_storage()` が失敗しエラーメッセージを出力して即時シャットダウンする。
+**Two security layers:**
 
-### 14.3 技術スタック
+1. Docker port forwarding: 127.0.0.1:8000:8000 blocks access outside the host.
+2. Application TrustedHostMiddleware rejects hosts other than localhost/127.0.0.1.
 
-| 分類 | 技術 |
-|------|------|
-| フロントエンド | React 18 + TypeScript + Vite |
-| グラフ描画 | Cytoscape.js + cose-bilkent レイアウト |
-| 状態管理 | Zustand |
-| スタイリング | Tailwind CSS（ダークモード対応） |
-| バックエンド API | FastAPI |
-| E2E テスト | Playwright + @axe-core/playwright |
+**Fail-fast for uninitialized DB:** If MCP has never initialized the DB,
+create_storage() fails in lifespan, emits an error and shuts down immediately.
 
-### 14.4 バックエンド API
+<a id="143-技術スタック"></a>
 
-| Method | Path | 機能 |
-|--------|------|------|
-| GET | `/api/stats/summary` | 統計サマリ（アクティブ/アーカイブ/総数/エッジ数/プロジェクト数） |
-| GET | `/api/stats/projects` | プロジェクト別統計 |
-| GET | `/api/graph/layout` | Cytoscape 形式グラフレイアウト（`limit` デフォルト 500） |
-| POST | `/api/graph/{id}/traverse` | グラフトラバーサル（seed ID からの探索） |
-| GET | `/api/memories/{id}` | 単一メモリ取得 |
-| POST | `/api/memories/search` | メモリ検索 |
-| GET | `/api/system/config` | 設定サマリ（ホワイトリスト方式） |
-| GET | `/api/logs/recent` | 直近ログ取得（リングバッファ） |
-| WebSocket | `/api/logs/ws` | リアルタイムログストリーミング |
+### 14.3 Technology stack
 
-### 14.5 フロントエンドページ構成
+| Category | Technology |
+| --- | --- |
+| Frontend | React 18 + TypeScript + Vite |
+| Graph rendering | Cytoscape.js + cose-bilkent layout |
+| State management | Zustand |
+| Styling | Tailwind CSS (dark mode) |
+| Backend API | FastAPI |
+| E2E testing | Playwright + @axe-core/playwright |
 
-| ページ | パス | 機能 |
-|--------|------|------|
-| Dashboard | `/` | 統計カード（アクティブ数・エッジ数・プロジェクト等）、プロジェクト一覧 |
-| NetworkView | `/network` | Cytoscape.js グラフ可視化、ノードクリック詳細パネル、上限到達警告 |
-| LogExplorer | `/logs` | リアルタイムログストリーミング、severity/テキストフィルター |
-| Settings | `/settings` | テーマ設定、API Base URL カスタマイズ（localStorage 永続化） |
+<a id="144-バックエンド-api"></a>
 
-### 14.6 グラフ表示の設計
+### 14.4 Backend API
 
-- **ノード上限**: 500（importance スコア上位）。超過時は `GraphTruncationWarning` バナーを表示
-- **ノードクリック**: `NodeDetailPanel` がスライドアウト表示（content / memoryType / importance / project）
-- **色分け**: [📜 Episodic]=青（`#3B82F6`）、[🧠 Semantic]=緑（`#10B981`）、[🕒 Procedural]=黄（`#F59E0B`）
-- **レイアウト**: cose-bilkent（物理ベース自動レイアウト）
+| Method | Path | Function |
+| --- | --- | --- |
+| GET | `/api/stats/summary` | Summary: active/archived/total memories, edge count, project count |
+| GET | `/api/stats/projects` | Per-project statistics |
+| GET | `/api/graph/layout` | Cytoscape graph layout (limit default 500) |
+| POST | `/api/graph/{id}/traverse` | Traversal from seed ID |
+| GET | `/api/memories/{id}` | Get one memory |
+| POST | `/api/memories/search` | Search memories |
+| GET | `/api/system/config` | Allow-listed configuration summary |
+| GET | `/api/logs/recent` | Recent logs from ring buffer |
+| WebSocket | `/api/logs/ws` | Real-time log streaming |
 
-### 14.7 ダークモード
+<a id="145-フロントエンドページ構成"></a>
 
-- Tailwind `darkMode: 'class'` 方式
-- `ThemeToggle` コンポーネントで `<html>` の `dark` クラスを切替
-- `localStorage('theme')` で永続化、App.tsx の mount 時に初期化
+### 14.5 Frontend pages
 
-### 14.8 E2E テスト（Playwright）
+| Page | Path | Function |
+| --- | --- | --- |
+| Dashboard | / | Statistic cards (active count, edges, projects, etc.) and project list |
+| NetworkView | /network | Cytoscape graph, click-node detail panel, truncation warning |
+| LogExplorer | /logs | Real-time log stream, severity/text filters |
+| Settings | /settings | Theme, API base URL customization (persisted in localStorage) |
 
-`frontend/e2e/dashboard.spec.ts` に以下のテストグループが実装済み:
+<a id="146-グラフ表示の設計"></a>
 
-| テストグループ | 内容 |
-|--------------|------|
-| Dashboard page | StatCard が `/api/stats/summary` のモック値を正しく描画 |
-| NetworkView page | Cytoscape コンテナ表示・truncation warning 動作 |
-| SPA routing | `/network`, `/logs`, `/settings` への直接アクセスが 200 を返す |
-| ThemeToggle | ダークモード切替が localStorage に永続化・別ページに伝播 |
-| LogExplorer | severity フィルター UI・テキスト検索フィルターの動作確認 |
-| Accessibility | axe-core WCAG2A/2AA による主要 3 ページの critical 違反ゼロ確認 |
+### 14.6 Graph presentation
 
-## 15. ChronosGate 連携
+- Node limit: 500 highest importance scores; display GraphTruncationWarning
+  banner when exceeded.
+- Node click: slide out NodeDetailPanel with content, memoryType, importance,
+  project.
+- Colors: [📜 Episodic] blue (#3B82F6), [🧠 Semantic] green (#10B981),
+  [🕒 Procedural] yellow (#F59E0B).
+- Layout: cose-bilkent physics-based automatic layout.
 
-ChronosGate は、ChronosGraph から分離された独立リポジトリで、AI エージェントのツール実行前にセキュリティ評価（IBAC / Guardrails / LLM Evaluator）を行います。ChronosGraph 本体は ChronosGate からの記憶検索リクエストに応答する長期記憶サーバーとして振る舞います。
+<a id="147-ダークモード"></a>
 
-詳細な仕様・構築手順は [ChronosGate リポジトリ](https://github.com/yohi/chronos-gate)（※プライベートリポジトリ）を参照してください。
+### 14.7 Dark mode
 
-### 15.1 連携インターフェース
+- Tailwind darkMode: 'class'.
+- ThemeToggle switches the dark class on `<html>`.
+- Persist localStorage('theme'); initialize on App.tsx mount.
 
-- **HTTP API**: `POST /evaluate` でツール実行前評価を受け付けます。
-- **CLI**: `chronos-gate evaluate --json-io` で stdin から JSON を受け取り、stdout に Decision を返します。
-- **Decision**: `"allow"`, `"deny"` (reason 必須), `"ask"` (ask_message 必須) のいずれか。
+<a id="148-e2e-テストplaywright"></a>
 
-### 15.2 必要な環境変数（ChronosGraph 側）
+### 14.8 E2E tests (Playwright)
 
-| 変数 | デフォルト | 説明 |
-|---|---|---|
-| `MCP_GATEWAY_URL` | `http://127.0.0.1:9100` | ChronosGate の HTTP エンドポイント |
-| `MCP_GATEWAY_API_KEY` | 未設定 | `agent_turn_hook.py` が ChronosGate へ送る API キー |
+The following groups are implemented in frontend/e2e/dashboard.spec.ts:
+
+| Group | Coverage |
+| --- | --- |
+| Dashboard page | StatCard renders mocked /api/stats/summary values |
+| NetworkView page | Cytoscape container and truncation warning |
+| SPA routing | Direct access to /network, /logs, /settings returns 200 |
+| ThemeToggle | Dark mode persists in localStorage and propagates across pages |
+| LogExplorer | Severity UI and text search filters |
+| Accessibility | Zero critical axe-core WCAG2A/2AA violations on three main pages |
+
+<a id="15-chronosgate-連携"></a>
+
+## 15. ChronosGate integration
+
+ChronosGate is a separate repository for pre-execution AI agent tool safety
+evaluation (IBAC, guardrails, LLM evaluator). ChronosGraph acts as the
+long-term memory server responding to memory queries from ChronosGate.
+For its current specification and setup, see the [ChronosGate repository](https://github.com/yohi/chronos-gate).
+The following records the existing integration boundary, not a second
+normative specification of ChronosGate.
+
+<a id="151-連携インターフェース"></a>
+
+### 15.1 Integration interface
+
+- HTTP API: POST /evaluate accepts pre-execution evaluation.
+- CLI: chronos-gate evaluate --json-io reads JSON on stdin and returns a Decision on stdout.
+- Decision: "allow", "deny" (reason required), or "ask" (ask_message required).
+
+<a id="152-必要な環境変数chronosgraph-側"></a>
+
+### 15.2 Required environment variables (ChronosGraph side)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| MCP_GATEWAY_URL | http://127.0.0.1:9100 | ChronosGate HTTP endpoint |
+| MCP_GATEWAY_API_KEY | Unset | API key sent by agent_turn_hook.py to ChronosGate |
+
 ---
 
 <a id="16-ロードマップ"></a>

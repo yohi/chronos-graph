@@ -176,6 +176,57 @@ async def test_shutdown_cancels_orphaned_work_after_drain_budget(
     assert runtime.state is RuntimeState.STOPPED
 
 
+@pytest.mark.asyncio
+async def test_orphaned_work_finishing_within_drain_budget_completes_before_dispose(
+    remote_settings: Settings,
+) -> None:
+    """タイムアウトして処理だけが残った状態で drain に入り、予算内に終われば完了させる。"""
+    settings = remote_settings.model_copy(
+        update={"remote_request_timeout_seconds": 0.2, "remote_shutdown_grace_seconds": 8.2}
+    )
+    assert shutdown_budget(settings).drain == pytest.approx(1.0)
+    server, counts = counted_server(settings)
+    gate = asyncio.Event()
+    order: list[str] = []
+    cancelled = asyncio.Event()
+
+    async def slow_save(**_: Any) -> str:
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        order.append("work_done")
+        return "{}"
+
+    server.memory_save = slow_save  # type: ignore[method-assign]
+    orig_shutdown = server.shutdown
+
+    async def recording_shutdown() -> None:
+        order.append("dispose")
+        await orig_shutdown()
+
+    server.shutdown = recording_shutdown  # type: ignore[method-assign]
+    app, runtime = make_app(settings, server)
+    orig_mark = runtime.mark_draining
+
+    def mark_draining() -> None:
+        orig_mark()
+        # drain に入った後、drain 予算 (1.0s) 内に処理を完了させる。
+        asyncio.get_running_loop().call_later(0.3, gate.set)
+
+    runtime.mark_draining = mark_draining  # type: ignore[method-assign]
+    async with run_asgi(app) as base:
+        async with sdk_client(f"{base}/mcp", TOKENS["cred-a"]) as a:
+            result = await a.call_tool("memory_save", {"content": "c"})
+            assert result.content[0].text == "timeout"  # type: ignore[union-attr]
+        assert not gate.is_set()  # 処理はまだ残っている
+    assert not cancelled.is_set()
+    assert order == ["work_done", "dispose"]
+    assert counts["shutdown"] == 1
+    assert runtime.state is RuntimeState.STOPPED
+
+
 def test_shutdown_budget_defaults() -> None:
     settings = Settings(_env_file=None, openai_api_key="sk-test")  # type: ignore[call-arg]
     budget = shutdown_budget(settings)

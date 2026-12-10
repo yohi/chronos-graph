@@ -444,10 +444,19 @@ class Orchestrator:
         return await self._storage.list_projects()
 
     async def health_check(self, timeout: float = 2.0) -> bool:
-        """ストレージが応答するかを確認する (リモート readiness 用)。"""
+        """ストレージが応答するかを確認する (リモート readiness 用)。
+
+        キャッシュを使わない ``ping()`` を持つアダプター (SQLite) では毎回 DB へ
+        問い合わせる。空の DB は正常として扱う。
+        """
+        # インスタンス属性ではなく型で判定する (モックの自動属性を誤検出しないため)。
+        ping = getattr(type(self._storage), "ping", None)
         try:
             async with asyncio.timeout(timeout):
-                await self._storage.get_vector_dimension()
+                if callable(ping):
+                    await ping(self._storage)
+                else:
+                    await self._storage.get_vector_dimension()
         except Exception:
             return False
         return True

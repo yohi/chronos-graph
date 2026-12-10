@@ -845,6 +845,23 @@ async def test_health_check_false_on_error_or_timeout() -> None:
 
 
 @pytest.mark.asyncio
+async def test_health_check_prefers_uncached_ping() -> None:
+    """ping() を持つアダプターでは、キャッシュされ得る次元取得ではなく ping を使う。"""
+
+    class PingStorage(MagicMock):
+        async def ping(self) -> None:
+            raise RuntimeError("db down")
+
+    storage = PingStorage()
+    storage.get_vector_dimension = AsyncMock(return_value=None)
+    storage.dispose = AsyncMock()
+    orch, *_ = await _build_orchestrator(storage=storage)
+    storage.get_vector_dimension.reset_mock()
+    assert await orch.health_check() is False
+    storage.get_vector_dimension.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_probe_embedding_dimension_uses_real_output_length() -> None:
     embedding = _make_mock_embedding(dimension=1536)
     orch, *_ = await _build_orchestrator(embedding=embedding)

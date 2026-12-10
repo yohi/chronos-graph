@@ -230,3 +230,26 @@ async def test_request_guard_rejects_large_body(remote_settings: Settings) -> No
     async with run_asgi(app) as base, httpx.AsyncClient() as client:
         resp = await client.post(f"{base}/mcp", content=big, headers=auth())
     assert resp.status_code == 413
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [ConnectionError, TimeoutError, OSError])
+async def test_search_graph_failure_is_internal_error(
+    remote_settings: Settings, exc_type: type[Exception]
+) -> None:
+    """PR #387 F-001: グラフ探索の接続系障害は成功 (空結果) ではなく internal_error。"""
+    app, server = build(remote_settings)
+    async with run_asgi(app) as base:
+        assert server.orchestrator is not None
+        async with sdk_client(f"{base}/mcp", TOKENS["cred-a"]) as s:
+            await s.call_tool("memory_save", {"content": "graph probe related fact"})
+            graph = server.orchestrator._retrieval_pipeline.graph_traversal
+            graph.graph_adapter.traverse = AsyncMock(  # type: ignore[method-assign]
+                side_effect=exc_type(f"graph down {SENTINEL}")
+            )
+            result = await s.call_tool(
+                "memory_search", {"query": "graph probe related fact", "top_k": 5}
+            )
+    assert graph.graph_adapter.traverse.await_count >= 1
+    assert result.isError and text(result) == "internal_error"
+    assert SENTINEL not in text(result)

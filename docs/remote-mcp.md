@@ -83,7 +83,7 @@ Startup refuses to run (exit code 2, message names only the failed check) when:
 | Malformed requests | HTTP 400 with JSON-RPC `-32700`/`-32600` and the fixed message `Invalid request`. Input is never echoed. |
 | Tools | `memory_save(content, source?, project?, tags?, importance?)` and `memory_search(query, project?, top_k?, max_tokens?)`. Unknown arguments are rejected. `source` is `conversation` or `manual`. |
 | Project | Optional. When given, it must equal the credential's project after trimming; otherwise `project_not_authorized`. |
-| Success payload | The same JSON as the stdio tools. `memory_search` returns an empty `results` list when nothing matches; storage or embedding failures return `internal_error` instead. |
+| Success payload | The same JSON as the stdio tools. `memory_search` returns an empty `results` list when nothing matches; storage, embedding or graph traversal failures return `internal_error` instead. |
 
 Tool error codes (returned as `isError: true` with the code as the only text):
 

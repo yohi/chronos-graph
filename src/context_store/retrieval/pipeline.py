@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict, cast
 
 from context_store.models.memory import MemorySource, ScoredMemory
 from context_store.models.search import SearchStrategy
@@ -181,17 +181,31 @@ class RetrievalPipeline:
             strict=strict,
             project=project,
         )
-        vector_results, keyword_results = await asyncio.gather(vector_task, keyword_task)
+        if strict:
+            # 一方が失敗しても開始済みの他方を管理外で走らせない。両方の終了を待って
+            # から最初の障害を送出する (リモートの WorkLimiter は親タスク終了で枠を解放する)。
+            gathered = await asyncio.gather(vector_task, keyword_task, return_exceptions=True)
+            for outcome in gathered:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            vector_results, keyword_results = cast(
+                tuple[list[ScoredMemory], list[ScoredMemory]], tuple(gathered)
+            )
+        else:
+            vector_results, keyword_results = await asyncio.gather(vector_task, keyword_task)
 
         # ステップ 3: グラフ検索 (ベクトル結果の上位3件を起点に実行)
         graph_memories: list[ScoredMemory] = []
         if strategy.graph_weight > 0 and vector_results:
             seed_ids = [r.memory.id for r in vector_results[:3]]
             try:
+                # strict はリモート専用。stdio の呼び出し形を変えないため True のときだけ渡す。
+                graph_extra: dict[str, bool] = {"strict": True} if strict else {}
                 graph_result = await self.graph_traversal.traverse(
                     seed_ids=seed_ids,
                     edge_types=None,
                     depth=strategy.graph_depth,
+                    **graph_extra,
                 )
                 # GraphResult のノードからメモリを取得し ScoredMemory に変換
                 if graph_result.nodes:

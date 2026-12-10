@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.1](https://github.com/yohi/chronos-graph/compare/v3.3.0...v3.3.1) (2026-12-10)
+
+
+### Documentation
+
+* refactor ChronosGraph v3.3 documentation to shared architecture standard ([#389](https://github.com/yohi/chronos-graph/issues/389)) ([d0327bb](https://github.com/yohi/chronos-graph/commit/d0327bbcc6cdafb137d51f100029a3fba9e2dda8))
+
 ## [3.3.0](https://github.com/yohi/chronos-graph/compare/v3.2.1...v3.3.0) (2026-12-10)
 
 

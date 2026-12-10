@@ -1,24 +1,31 @@
-# ChronosGraph (旧: Context Store MCP v2.0) — 設計・仕様書
+# ChronosGraph — Technical Specification
 
-> **名称について**: 本システムの正式プロジェクト名称は「**ChronosGraph**」です。開発・運用上の混乱を防ぐため、パッケージ名、モジュール名、データベース名、環境変数のプレフィックス等といった内部コンポーネント名としては引き続き `context_store` / `context-store-mcp` を使用するマッピングを採用しています。
-> 
-> **名称マッピング表と移行ガイダンス**:
-> 
-> | 項目 | 使用する名称 | 備考 |
-> |---|---|---|
-> | 正式プロジェクト名 | **ChronosGraph** | README.mdのタイトルや一般向けドキュメントで使用 |
-> | PyPI パッケージ名 | `context-store-mcp` | `pyproject.toml` の `name` |
-> | Python モジュール名 | `context_store` | `src/context_store/` など |
-> | CLI コマンド | `context-store` | `python -m context_store` など |
-> | データベース名 | `context_store` | PostgreSQL の DB名・ユーザー名 |
-> | Docker サービス名 | `postgres`, `neo4j`, `redis` | 外部バックエンド利用時のみ |
-> | 環境変数プレフィックス| (なし) | `POSTGRES_DB` など既存のまま |
-> 
-> **互換性の保証**:
-> 名称変更に伴う破壊的変更はありません。既存の `.env` ファイル、MCP クライアント設定、データベースファイル（`memories.db`）はそのまま利用可能です。バージョンは `v2.0` として扱われます。
-> **検索性の維持**: 古い名称で検索するユーザーのディスカバビリティを維持するため、README.md の冒頭等には旧名称（Context Store MCP）を併記することを推奨します。
+This is the normative specification. Human onboarding starts at [README.md](README.md);
+agent behavior is defined in [AGENTS.md](AGENTS.md). Configuration reference:
+[docs/configuration.md](docs/configuration.md). The dedicated remote contract is
+[docs/remote-mcp.md](docs/remote-mcp.md).
 
-> AIエージェント向け MCP ベース長期記憶システム
+**Language migration status:** English is canonical under the
+[yohi documentation standard](https://github.com/yohi/.github/blob/926a5360f38a9daf9bcb59cfb60c5cf2a178428d/docs/documentation-architecture.md).
+Existing detailed Japanese sections remain normative until translated without
+semantic loss. This is one specification; there is no separate localized SPEC.
+
+## Naming and compatibility
+
+| Item | Canonical name |
+| --- | --- |
+| Project | ChronosGraph (formerly Context Store MCP) |
+| Python distribution | `context-store-mcp` |
+| Python module | `context_store` |
+| Local CLI | `context-store` / `python -m context_store` |
+| Remote CLI | `context-store-remote` (introduced in v3.3.0) |
+| PostgreSQL database/user | `context_store` |
+| External service names | `postgres`, `neo4j`, `redis` |
+| Environment variables | Existing names, e.g. `POSTGRES_DB`; see configuration reference |
+
+The historical rename did not itself require config or database changes. It
+does not waive version-specific migration requirements; see [Migration](docs/migration.md)
+and [CHANGELOG.md](CHANGELOG.md).
 
 ## 1. 製品概要
 
@@ -49,8 +56,7 @@ AIエージェント（Claude Code / Gemini CLI / Cursor 等）にセッショ�
 
 ### 2.1 アーキテクチャパターン
 
-**パイプライン指向アーキテクチャ** を採用する。
-処理を3つの独立したパイプラインに分離し、Orchestrator が統合・調整する。
+**Pipeline-oriented architecture.** The Orchestrator coordinates ingestion, retrieval and lifecycle. The following diagram describes local stdio and the shared core. Remote owns a separate FastMCP/ASGI runtime, credential registry, strict dispatcher and work limiter, without exposing the local administrative or batch tools.
 
 ```text
 ┌─────────────────────────────────────────────────────────────┐
@@ -595,32 +601,35 @@ composite_score = (
 
 ## 7. MCP インターフェース
 
-### 7.1 サーバー初期化
+<a id="71-サーバー初期化"></a>
 
-FastMCP を使用. 重いモジュール（sentence-transformers 等）は**遅延ロード**する。
+### 7.1 Server initialization
 
-- 起動時: MCP ハンドシェイクのみ（軽量）
-- 初回ツール呼び出し時: Orchestrator / Storage / Embedding の初期化
-- 排他制御: 複数ツールの同時非同期呼び出しに備え、`asyncio.Lock` で初期化を排他制御する
+Local stdio uses FastMCP and lazy-loads heavy modules. Startup performs the
+handshake; the first tool call initializes Orchestrator, storage and embedding.
+An `asyncio.Lock` serializes initialization across concurrent calls.
 
-### 7.1.1 トランスポート
+<a id="711-トランスポート"></a>
 
-既定のエントリーポイント `context-store` は `stdio`（標準入出力）モードで動作する。
-stdio の挙動・ツール一覧・ログはリモートモードの追加によって変わらない。
+### 7.1.1 Transport
 
-リモートモード（Issue #386 Pilot）は別エントリーポイント `context-store-remote` で
-明示的に有効化する（`REMOTE_ENABLED=true` 必須、既定は無効でフェイルクローズ）。
+The default `context-store` entry point uses stdio. Remote MCP (Issue #386,
+introduced in v3.3.0) is a separate opt-in `context-store-remote` entry point.
+It is disabled by default and fails closed on invalid startup configuration.
 
-- トランスポート: Streamable HTTP（stateless、JSON 応答、単一エンドポイント `REMOTE_PATH`）
-- 認証: 静的スコープ付き Bearer Credential（`cgr_…`）。Credential ごとに Principal・
-  単一 Project・許可ツール・有効期限・失効を持ち、Project はサーバー側で決定する
-- 公開ツール: `memory_save` と `memory_search` のみ。未対応引数は `invalid_arguments`
-- 構成: SQLite + インメモリキャッシュ + ローカル埋め込みモデル（オフライン強制）
+The dedicated [remote contract](docs/remote-mcp.md) owns its protocol, authorization,
+error, lifecycle and deployment rules. In summary: stateless JSON Streamable HTTP,
+static scoped bearer credentials, credential-bound project, two tools
+(`memory_save`, `memory_search`), rejected unsupported arguments, dedicated
+SQLite/in-memory/offline-model configuration. OAuth, stateful sessions and
+MCP revision 2026-07-28 are outside pilot scope.
 
-詳細なデプロイ契約・エラーコード・運用手順は [docs/remote-mcp.md](docs/remote-mcp.md) を参照。
-OAuth、stateful セッション、MCP 2026-07-28 は対象外。
+Sections 7.2–7.4 describe **local stdio** unless explicitly stated otherwise.
+Remote tool schemas and failure semantics are in the dedicated contract.
 
 ### 7.2 ツール一覧
+
+Local stdio exposes eight tools (including `session_flush` in §4) and two resources (§7.3).
 
 #### `memory_save` — 記憶の保存
 
@@ -659,7 +668,7 @@ SSRF（Server-Side Request Forgery）を防ぐ以下の制約を**必須**で適
 | リダイレクト | 最大 3 回 |
 | レスポンスサイズ | 最大 10 MB（ストリーミング受信による到達時即時中断） |
 | タイムアウト | 30 秒 |
-| 許可 Content-Type | `text/*`, `application/json`, `application/pdf` |
+| 許可 Content-Type（既定） | `text/*`, `application/json`（`URL_ALLOWED_CONTENT_TYPES`） |
 
 プライベート IP の判定対象:
 
@@ -680,7 +689,7 @@ DNS リバインディング攻撃（初回は公開 IP → TTL 切れ後にプ�
 2. 取得した IP がプライベート IP 空間に該当しないことを検証
 3. 検証済みの IP アドレスに対して直接接続する際、TLS ハンドシェイクにおいて `server_hostname` (SNI) に元のホスト名を設定し、かつ完全な証明書検証（ホスト名一致確認を含む）を強制する。証明書の不一致や検証失敗が発生した場合は接続を拒否する。
 4. 検証済みの IP と TLS 設定を使用して HTTP リクエストを発行（`Host` ヘッダーは元のホスト名を設定）
-5. レスポンスヘッダーの `Content-Type` が許可リスト（`text/*`, `application/json`, `application/pdf`）に含まれることを検証し、不一致の場合は接続を中断する（ボディのストリーミング開始前・ヘッダー受信直後に行うこと）
+5. レスポンスヘッダーの `Content-Type` が設定された許可リスト（既定は `text/*`, `application/json`）に含まれることを検証し、不一致の場合は接続を中断する（ボディのストリーミング開始前・ヘッダー受信直後に行うこと）
 6. コネクション確立後、レスポンスボディを `httpx` のストリーミングリクエスト (`stream`) で受信し、チャンクごとに受信累積サイズを監視する。10MB を超過した時点で直ちに通信を中断 (Abort) すること。これにより巨大ファイルによるプロセス側の OOM (メモリ枯渇) やネットワーク帯域の浪費を防止する。
 7. リダイレクト発生時は、遷移先 URL に対して手順 1-6 を再実行
 
@@ -1164,6 +1173,7 @@ class PolicyHook(Protocol):
 context-store-mcp/
 ├── pyproject.toml
 ├── docker-compose.yml
+├── docker/remote/                # Remote pilot build and reference Compose
 ├── .env.example
 ├── SPEC.md                        # 本ドキュメント
 │
@@ -1176,6 +1186,7 @@ context-store-mcp/
 │   │   ├── server.py              # FastMCP サーバー（エントリーポイント）
 │   │   ├── orchestrator.py        # パイプラインの統合・調整
 │   │   ├── config.py              # pydantic-settings 設定
+│   │   ├── remote/               # Opt-in remote runtime, auth, limits, backup
 │   │   │
 │   │   ├── ingestion/             # Ingestion Pipeline
 │   │   │   ├── __init__.py
@@ -1256,7 +1267,10 @@ context-store-mcp/
 │   └── conftest.py
 │
 └── docs/
-    └── (設計資料は SPEC.md に統合済み)
+    ├── configuration.md          # Configuration reference
+    ├── remote-mcp.md             # Remote contract and operations
+    ├── agent-setup-protocol.md   # Canonical agent setup
+    └── superpowers/              # Historical designs and plans
 ```
 
 ---
@@ -1332,7 +1346,8 @@ SQLITE_MAX_CONCURRENT_CONNECTIONS=5
 SQLITE_MAX_QUEUED_REQUESTS=20        # セマフォ取得待ちの最大キュー数 (超過時は即時拒否)
 SQLITE_ACQUIRE_TIMEOUT=2.0           # seconds (セマフォ取得待ちタイムアウト)
 
-# === Remote MCP (context-store-remote のみ。stdio では無視される) ===
+# === Remote MCP (shared Settings validate values in stdio too) ===
+# See docs/configuration.md §14; leave unset for stdio. Invalid types/ranges can break startup.
 REMOTE_ENABLED=false                 # true で context-store-remote の起動を許可
 REMOTE_HOST=127.0.0.1
 REMOTE_PORT=8765
@@ -1506,80 +1521,47 @@ ChronosGate は、ChronosGraph から分離された独立リポジトリで、A
 | `MCP_GATEWAY_API_KEY` | 未設定 | `agent_turn_hook.py` が ChronosGate へ送る API キー |
 ---
 
-## 16. ロードマップ
+<a id="16-ロードマップ"></a>
 
-### 16.1 実装済み（2026-05-10 時点）
+## 16. Development status and roadmap
 
-| 機能 | 備考 |
-|------|------|
-| SQLite バックエンド（Read-Only 対応含む） | `file:...?mode=ro` URI モード実装済み |
-| PostgreSQL + pgvector バックエンド | |
-| Supabase (PostgREST) バックエンド | HTTPS (443) 経由、Supabase Data API 経由で動作 |
-| Neo4j グラフアダプタ（READ_ACCESS 対応） | |
-| Ingestion Pipeline（全 Source Adapter） | ConversationAdapter / ManualAdapter / URLAdapter |
-| Retrieval Pipeline（ハイブリッド検索・RRF） | |
-| Lifecycle Manager（衰退・アーカイブ・パージ） | 明示的な `memory_prune` は現行実装では SQLite バックエンドのみ実行し、PostgreSQL / Supabase ではスキップ |
-| MCP 7 ツール + 2 リソース | FastMCP ベース |
-| グラフトラバーサル（timeout・depth 制限） | RetrievalPipeline 内の GraphTraversal は対応。`memory_search_graph` 専用 API の `edge_types` / `depth` 反映は未実装 |
-| Dashboard Web UI（バックエンド + フロントエンド） | SQLite read-only 中心。PostgreSQL / Supabase read-only は限定機能にフォールバック。§14 参照 |
-| Docker Compose 統合（chronos-dashboard サービス） | `127.0.0.1:8000:8000` バインド |
-| pre-commit フック（ruff / mypy / shellcheck） | |
-| Playwright E2E テスト（6 テストグループ + axe-core） | |
-| ChronosGate 分離 | Universal Evaluator / Permission Hook を独立リポジトリへ移管 |
+GitHub Issues own priorities, planned work and completion status.
+[CHANGELOG.md](CHANGELOG.md) records release history. Old schedules and plans
+are not evidence of implementation.
 
-### 16.2 近期予定（1-2 ヶ月）
+### 16.1 Current implementation (v3.3.0 baseline)
 
-| 機能 | 優先度 | 概要 |
-|------|--------|------|
-| ChronosGate: Server-defined Prompts (Hook) | High | サーバー側からエージェントのコンテキストにプロンプト（役割と利用可能ツール）を動的注入する `prompts/list`, `prompts/get` の実装。エージェント側の手動プロンプト設定の手間をゼロにし、権限設定の「最大効率」を実現する。 |
-| Dashboard: 統計クエリキャッシング | Medium | `cachetools.TTLCache` 等による短 TTL（5-30 秒）インメモリキャッシュ。100k+ ノード規模での SLO 維持が目的 |
-| Dashboard: メモリ検索 UI | Medium | Settings または NetworkView にメモリ検索フォームを追加（`/api/memories/search` 利用） |
-| 埋め込みベクトル自動マイグレーション | Medium | プロバイダー切替時の次元数変更に対応する再埋め込みスクリプト（`scripts/migrate_dimension.py`）。現状はフェイルファスト停止のみ（v2.1 ロードマップ） |
-| ベンチマーク artifact 自動化 | Low | `memory_edges` 10,000 件での depth=2/5 トラバーサルレイテンシを CI で記録 |
+Local stdio exposes eight tools and two resources. Remote MCP was implemented
+in PR #387 and released in v3.3.0; upstream Issue #386 is closed. Stage A–C
+evidence and limitations are in [remote-mcp.md](docs/remote-mcp.md). Stage D
+admission remains separate under [Eternal #2](https://github.com/yohi/eternal/issues/2).
+ChronosGate owns the independent policy gateway and its own roadmap.
 
-### 16.3 中期予定（2-4 ヶ月）
+### 16.2 Adaptive memory
 
-| 機能 | 概要 |
-|------|------|
-| Dashboard: グラフ分析 | 次数分布・クラスタ検出・Community Detection の可視化 |
-| Dashboard: 時系列再生 | `created_at` フィルター × スライダー UI でグラフの時間変化を再生 |
-| Dashboard: エクスポート | グラフスナップショットの PDF/画像エクスポート |
-| Dashboard: 統合運用モード | `context_store --with-dashboard` で MCP + Dashboard を同居起動 |
-| 概念ドリフト検出 | `CONTRADICTS` エッジの自動検出・ユーザー通知・自動統合ロジック |
-| マルチプロバイダー統合強化 | LiteLLM / Custom API エンドポイントの本番安定化・テスト拡充 |
+[Roadmap #384](https://github.com/yohi/chronos-graph/issues/384) owns the direction:
 
-### 16.4 長期予定（6 ヶ月以上）
+| Phase | Issues |
+| --- | --- |
+| Semantic contract | #377 memory type, #378 dedicated graph traversal |
+| Observation and evaluation | #379 feedback data plane, #380 evaluation, #381 decision providers |
+| Adaptive policy | #382 learned retrieval, #383 outcome-driven lifecycle |
 
-| 機能 | 概要 |
-|------|------|
-| RL 統合 | ActionLogger / RewardSignal / PolicyHook の実装。エージェントの行動ログから報酬シグナルを収集し検索戦略を強化学習で最適化 |
-| マルチテナント対応 | Project isolation の強化（テナント間データ分離・権限管理） |
-| 大規模最適化 | 100k+ ノード規模での Cytoscape WebWorker 化・グラフレンダリング最適化 |
-| Neo4j フル統合 | Dashboard での Neo4j バックエンド接続と高度なグラフクエリ（Cypher）対応 |
+Observe before learning; evaluate before adaptation. Destructive lifecycle
+changes require stronger evidence than reversible retrieval choices. RL is
+not mandatory if it does not improve over a static policy.
 
-### 16.5 改善課題：MCP メモリ操作タイムアウト対策（Phase 2 以降）
+[PR #385](https://github.com/yohi/chronos-graph/pull/385) remains a separate
+durable OpenCode all-mode ingestion proposal; a historical design is not
+evidence of current implementation or client compatibility.
 
-2026-05-26 のリモート DB（Supabase Data API）前提のボトルネック監査で抽出された改善候補のうち、Phase 1 最適化（実装完了）のスコープ外として後回しになった項目をここにトラッキングする。Phase 1 で対処済みの項目（A-1/A-2/A-3 前半/B-1/C-1/C-2/C-4）は本表からは除外している。
+### 16.3 Historical planning record
 
-#### D. ChronosGate 層の改善（タイムアウト・評価レイテンシ）
-
-| ID | 改善項目 | 影響 | 優先度 | 主要箇所 |
-|----|---------|------|--------|---------|
-| D-1 | `UpstreamClient.call_tool` への明示タイムアウト導入 | ChronosGate で `mcp.ClientSession.call_tool` を `asyncio.wait_for` でラップし、ツール単位のタイムアウトと `UpstreamError` への正規化を行う。 | High (実装済) | ChronosGate `src/chronos_gate/upstream/context_store_client.py` |
-| D-2 | Universal Evaluator (LiteLLM) のレイテンシ最適化 | `CHRONOS_EVALUATOR_API_KEY` 設定時、read 系ツールの評価バイパス、評価結果の短 TTL キャッシュ、LLM / memory retrieve のタイムアウト管理を ChronosGate 側で行う。 | High (実装済) | ChronosGate `src/chronos_gate/policy/` |
-| D-3 | 承認モードのタイムアウト調整とバイパス分類 | ChronosGate の Blocking 承認モードで read-only ツールの承認バイパスと `GatewaySettings` による承認待機タイムアウト調整を行う。 | Medium (実装済) | ChronosGate `src/chronos_gate/server.py` |
-
-#### E. ストレージ・取り込みパイプライン層の追加改善（中〜低影響）
-
-| ID | 改善項目 | 影響 | 優先度 | 主要箇所 |
-|----|---------|------|--------|---------|
-| E-1 | `IngestionPipeline._process_chunk` の並列化 (A-3 後半) | Phase 1 で全チャンクの埋め込みは `embed_batch` で一括化したが、`_process_chunk` 自体は依然として逐次。`graph_enabled=false`（Supabase 等）の場合は CHUNK 系エッジ依存が無いので `asyncio.gather` + Semaphore でチャンク間を並列化できる。grand-enabled 構成では document_id 単位での順序保証が必要。 | High (実装済) | `src/context_store/ingestion/pipeline.py:218-263` |
-| E-2 | OpenAI / LiteLLM 埋め込みプロバイダのリトライ調整 (B-2) | 現在は `stop_after_attempt(5)` × `wait_exponential(min=1, max=60)` で最悪 5×60s=300s。`max=10` 程度への縮小、per-attempt timeout の短縮（10s 程度）、`Retry-After` ヘッダ尊重を導入し、Embedding バックエンドの 429/5xx でクライアント側 MCP タイムアウトを大幅超過しないようにする。 | High (実装済) | `src/context_store/embedding/openai.py:101-117`, `src/context_store/embedding/litellm.py:107-117` |
-| E-3 | Supabase `keyword_search` の検索戦略改善 (C-3) | 現状は `ilike("content", "%X%")` でトリグラム索引を前提。短いクエリ（CJK 1 文字など）では planner がシーケンシャルスキャンへフォールバックする。短すぎる query の早期 return、または `to_tsvector` + GIN(tsvector) ベースの全文検索 RPC へ移行することで大規模化に備える。 | Medium | `src/context_store/storage/supabase.py:291-316`, `supabase/migrations/20260518000001_initial_schema.sql:45-46` |
-| E-4 | `GraphLinker._build_semantic_edges` の `vector_search` 重複呼び出し解消 | `Postgres + Neo4j` 構成で 1 件保存ごとに dedup 用 `vector_search` と SEMANTICALLY_RELATED 用 `vector_search` が 2 回発行される。Deduplicator の結果（`similar_memories` リスト）を `GraphLinker.link()` にパススルーするか、`IngestionPipeline` 側でキャッシュして再利用する。Supabase バックエンドでは `graph_enabled=false` のため影響なし。 | Medium | `src/context_store/ingestion/graph_linker.py:106-131`, `src/context_store/ingestion/deduplicator.py:60-86`, `src/context_store/ingestion/pipeline.py:362-364` |
-| E-5 | `Orchestrator.stats()` の `count_by_filter` 2 本を 1 RPC に統合 | active/archived のカウントで HTTPS 2 本発生。Supabase に `count_active_and_archived(p_project text)` RPC を追加し 1 ラウンドトリップに集約する。`head=True` で軽いが、ダッシュボード等で頻繁に呼ばれるケースで効く。 | Low | `src/context_store/orchestrator.py:394-414`, `src/context_store/storage/supabase.py:371-382` |
-| E-6 | InMemoryCacheAdapter の再起動時コールドスタート解消 | `cache_backend=inmemory` だとプロセスごとに分離・再起動でキャッシュ消失。マルチプロセス・再起動耐性が必要な本番では `cache_backend=redis` を既定推奨に格上げ、または起動時の warm-up（よく使われる project の `memory_search` を 1 度実行）を導入する。 | Low | `src/context_store/storage/inmemory.py`, `src/context_store/storage/factory.py:251-269` |
-| E-7 | ローカル埋め込みモデルの eager preload（MCP lifespan 連携） | Phase 1 では `LocalModelEmbeddingProvider.start()` を追加したが、Orchestrator は lazy 初期化のため auto-invoke しても初回ツール呼び出しの cold-start を実質削減できない。FastMCP の `lifespan` 起動フックで `EmbeddingProvider` を eager 構築・`start()` し、`ChronosServer._do_initialize` が再構築せず既存インスタンスを再利用する設計に切り替えれば、初回呼び出しのレイテンシからモデルロード時間（ruri-v3-310m で 5-10 秒）を完全に外せる。 | Medium | `src/context_store/server.py`, `src/context_store/orchestrator.py:474-611`, `src/context_store/embedding/local_model.py` |
+The old time-relative schedule, dashboard ideas and May 2026 performance
+audit candidates remain available in the immutable
+[pre-refactor §16](https://github.com/yohi/chronos-graph/blob/96758af056d6b37f8f0c301dcb0e22644057ac8d/SPEC.md#16-ロードマップ).
+These are historical candidates, not current commitments. Their removal
+from the active roadmap is not approval, rejection or implementation.
 
 ---
 
@@ -1978,7 +1960,7 @@ Save / Recall の記憶運用ルールを、常時 context を消費する syste
 - 対応 Agent: `claudecode` / `codex` / `opencode`（公式の global 設置経路が確立した Agent のみ）
 - 対象外: Cursor CLI / Antigravity への配布、ユーザー管理資産の自動削除・自動 migration（非破壊検出と warning は対象）、wheel への Agent 資産同梱と専用 installer CLI の追加
 - 非破壊契約: 既存 instructions の marker 外は byte-for-byte 保持、他 Skills は変更しない
-- 詳細な運用規則は各 `SKILL.md` が唯一の SSOT とする。Recall は task start / prior-work 参照 / 既知解決があり得る error / convention decision での project-scoped 検索、結果の可視化、current state への grounding を維持する。Save は `selective` での完了・failure-to-success trigger、Semantic / Procedural 形式、自律的な `memory_save`、8,000 文字時の `session_flush` を維持する。
+- 詳細な運用規則は各 `SKILL.md` が唯一の SSOT とする。Recall は task start / prior-work 参照 / 既知解決があり得る error / convention decision での project-scoped 検索、結果の可視化、current state への grounding を維持する。Save は `selective` での完了・failure-to-success trigger、Semantic / Procedural 形式、自律的な `memory_save`、ローカル stdio で公開済みかつ承認済みの場合の 8,000 文字時の `session_flush` を維持する。Remote Pilot では公開された保存・検索のみを使用し、`session_flush` や all-mode 取り込みを代替実行しない。詳細な行動規則は Skill を正本とする。
 - この配布レイヤーは `memory_save`、`memory_search`、`session_flush` の API・発火 semantics、`CHRONOS_INGESTION_MODE` の意味、turn-end ingestion の payload / 送信処理、storage / retrieval engine、既存の Cursor / Antigravity payload parser を変更しない。
 
 ### 19.2 Repository SSOT (`agent-assets/`)

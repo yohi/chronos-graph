@@ -1,5 +1,29 @@
 # Agent Setup Protocol
 
+This English document is the canonical agent-facing setup procedure. The
+[Japanese setup guide](agent-setup-protocol.ja.md) is a human-facing overview.
+
+## Choose the transport first
+
+The bootstrap phases below configure **local stdio**. The existing flag
+`--source remote` means a released package launched locally with `uvx`, not
+HTTP. `--source local` means a local checkout. Neither flag deploys a remote service.
+
+For an already deployed managed remote endpoint, use the
+[Remote MCP client contract](remote-mcp.md#5-client-configuration).
+Confirm the approved private endpoint, client, credential-bound project and
+allowed tools. Obtain explicit approval before changing configuration,
+installing agent assets or sending synthetic test data. Never collect raw
+tokens in chat or create ad-hoc client config files; use the existing
+configuration ownership mechanism, or hand instructions to the Owner if that
+mechanism cannot support the connection. Do not run bootstrap as an HTTP
+installer or deploy Eternal here. Remote exposes only scoped save/search,
+not all-mode hooks, `session_flush`, URL ingestion or administrative tools.
+Verify MCP initialization and a scope-appropriate synthetic smoke test; do not
+treat a connection test as deployment admission or assume timed-out saves failed.
+
+For local stdio, continue with the mandatory protocol below.
+
 > [!CAUTION]
 > **Mandatory instruction for AI agents:**
 > If you are an AI agent (Claude Code, Gemini CLI, Cursor, etc.), you MUST follow this protocol before taking any action with side effects (installing software, creating or modifying files, running commands).
@@ -40,7 +64,7 @@ Use `ask_question` (or equivalent) to collect the following choices at once.
 
 *(Note: ChronosGraph's long-term-memory MCP setup does not include an LLM evaluator. Safety evaluation is handled by ChronosGate.)*
 
-1. **Source / launch method:**
+1. **Local stdio package source / launch method:**
    - `remote` (recommended): run the released package with `uvx` without cloning it for the server. Bootstrap still requires a local checkout or an extracted release tarball containing `scripts/bootstrap.sh` and `agent-assets/`.
    - `local`: run directly inside a local clone of this repository.
 2. **Ingestion mode:**
@@ -129,7 +153,7 @@ paths, run `dry-run` only or stop.
 checkout or a released package. It does not download or extract bootstrap files,
 and it does not select `uvx` by itself. The SSOT for Agent assets is always
 `agent-assets/` in the checkout used to run bootstrap. Use `--mcp-method` and
-`--uv-from` to select the remote package launch command.
+`--uv-from` to select the release package launch command, not an HTTP endpoint.
 
 For `remote`, use the full commit SHA published for the release rather than a
 mutable tag. Obtain the checksum asset published with that release, verify the

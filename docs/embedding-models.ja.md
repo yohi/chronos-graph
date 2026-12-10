@@ -1,8 +1,15 @@
 # 埋め込みモデルの選定ガイド
 
+[English](embedding-models.md)
+
+> [!NOTE]
+> この文書は [English version](embedding-models.md) の日本語訳です。差異がある場合は英語版を正とします。
+
 ChronosGraph では、デフォルトのローカル埋め込みモデルとして
 **`cl-nagoya/ruri-v3-310m`** を採用しています。
 このドキュメントでは、その選定理由と、環境に応じた代替モデルの候補について解説します。
+
+ローカルstdio向けのモデル選定ガイドです。Remoteでは固定されたオフラインモデルディレクトリとManifestが必要で、可変のモデル名や外部APIは使用しません。[Remote MCP](remote-mcp.md#3-build-and-run) を参照してください。
 
 ---
 

@@ -18,9 +18,11 @@ When starting or advancing a task, actively invoke the `memory_search` tool acco
    - You are about to make a decision that likely has an established project convention (recall Semantic memories).
 
 2. **How to Search (Tool Usage):**
+   - Use only tools and arguments actually advertised by the configured server, within the authorized project and tool scope.
+   - Remote exposes only scoped `memory_search` and `memory_save`. Omit `project` to use the credential-bound project, or supply its exact authorized identity. Never use `.`, path aliases, inferred repository names or another project. Do not send `memory_type` or other unsupported arguments.
    - Primary: `memory_search` with a natural-language `query` describing what you need, scoped by `project`, with `top_k` (default 10).
-   - Optional: `memory_search_graph` to follow relationships from a starting point when a single query is insufficient.
-   - Optional: `memory_stats` at session start to check whether any memory exists for this project before searching.
+   - Optional (local stdio, only if advertised and applicable): `memory_search_graph` to follow relationships from a starting point when a single query is insufficient.
+   - Optional (local stdio, only if advertised): `memory_stats` at session start to check whether any memory exists for this project before searching.
 
 3. **Make Recall Visible (Surface the Result):**
    Recall must be observable, exactly as saving is a visible tool call. After searching:
@@ -38,9 +40,9 @@ When starting or advancing a task, actively invoke the `memory_search` tool acco
   - Convention, config value, or fact → recall **[🧠 Semantic]** knowledge.
   - Steps that fixed a past error, or an optimal command set → recall **[🕒 Procedural]** solutions.
   - What happened in a prior session or conversation → recall **[📜 Episodic]** events.
-- **Scope with `project`:** Always pass the project name so recall stays relevant and low-noise.
+- **Scope by project:** Pass the local project filter, or use the credential-bound remote project as above.
 - **Search once, not on every turn:** Recall at task start and at genuine decision or error points. Do not re-search what you already recalled this session.
-- **Current behavior caveat:** `memory_search` returns hybrid (vector + keyword) results; the `memory_type` argument is accepted for forward compatibility but does not yet filter results, and `memory_search_graph`'s `edge_types` / `depth` currently fall back to standard hybrid search. Rely on a well-phrased `query` rather than on these filters.
+- **Current behavior caveat:** in local stdio, `memory_search` returns hybrid results; the `memory_type` argument is accepted for forward compatibility but does not yet filter results, and `memory_search_graph`'s `edge_types` / `depth` currently fall back to standard hybrid search. Rely on a well-phrased `query` rather than on these filters.
 </retrieval_rules>
 
 <recall_constraints>
@@ -54,7 +56,7 @@ After calling `memory_search` (or `memory_search_graph` / `memory_stats`), perfo
 
 1. **Justification for Tool Call:**
    - [ ] Did you recall at the right moment (new task start, prior-work reference, error, or convention decision)?
-   - [ ] Did you pass a specific natural-language `query` scoped with `project`?
+   - [ ] Did you pass a specific natural-language `query` scoped to the authorized local or remote project?
 
 2. **Visibility of Recall:**
    - [ ] Did you surface the outcome to the user (either "applying recalled X" or "no relevant memory found")?

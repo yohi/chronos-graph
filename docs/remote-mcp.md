@@ -2,7 +2,14 @@
 
 This document describes the remote MCP pilot (Issue #386). It is the upstream
 deployment interface that Eternal consumes. The stdio server
-(`context-store`) is unchanged and remains the default.
+(`context-store`) is unchanged and remains the default. This is the canonical
+remote protocol, deployment and operations reference.
+
+First supported release: [v3.3.0](https://github.com/yohi/chronos-graph/releases/tag/v3.3.0)
+(source commit `96758af056d6b37f8f0c301dcb0e22644057ac8d`; implementation merge
+`47f35682c73708de85bf5e6c3814442b47ccd8f7`). Section 12 records the original
+pilot evidence, not a new run for each release. Eternal must separately select
+and admit the actual artifact and environment.
 
 - Design: [Remote MCP pilot design](superpowers/specs/2026-12-10-remote-mcp-pilot-design.md)
 - Plan: [Remote MCP pilot plan](superpowers/plans/2026-12-10-remote-mcp-pilot.md)

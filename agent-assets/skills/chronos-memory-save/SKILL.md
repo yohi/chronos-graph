@@ -21,14 +21,14 @@ When performing tasks, actively invoke the `memory_save` tool according to the f
    - **Procedural (Steps/Solutions):** Root causes of complex errors and the specific steps taken to resolve them, or optimal command sets for specific tasks.
 
 3. **Tool Execution:**
-   Immediately call the `memory_save` tool when a valuable memory is identified. The saved text must be a "specific, independent summary" that can be understood by yourself (or other agents) in the future without any context.
+   Call `memory_save` only if the configured server exposes it and the destination/project and data are authorized. Save a specific, independent summary, not secrets or unapproved sensitive content.
+   For local stdio, use the known project. For managed remote, omit `project` or use the exact credential-bound project. Do not send unsupported arguments, path aliases or `.`.
+   A remote `timeout` means outcome unknown; work may continue. Do not blindly retry or assume exactly-once deduplication.
 
-4. **Batch Session Saving (session_flush):**
-   Invoke the `session_flush` tool to batch save the entire conversation log when:
-   - The total character count of the conversation log reaches 8,000.
+4. **Batch Session Saving (local stdio only):**
+   If `session_flush` is exposed and the destination and conversation data are authorized, invoke it when the log reaches 8,000 characters. Pass the authorized conversation text to `conversation_log`; `session_id` is optional.
+   The managed remote pilot does not expose `session_flush` or support all-mode ingestion. If the tool is unavailable, skip batch saving; never emulate it by sending the entire conversation through `memory_save` or another endpoint.
 
-   Temporary conversation logs are automatically classified and saved as EPISODIC memories via `session_flush`, so manual saving via `memory_save` for general logs is unnecessary.
-   Pass the full conversation text to the `conversation_log` argument. The `session_id` is optional (it will be auto-generated).
 </instructions>
 
 <memory_rules>
@@ -47,11 +47,11 @@ When performing tasks, actively invoke the `memory_save` tool according to the f
   - Example: `[🕒 Procedural] When pytest fails with ModuleNotFoundError: 1. Verify execution inside devcontainer 2. Reinstall dependencies via 'uv sync' 3. Ensure 'src' is in PYTHONPATH`
 
 - **No Fear of Duplication:**
-  If a previously saved rule or knowledge is updated, simply save the latest state using `memory_save`. The backend Deduplicator (with similarity >= 0.90) will automatically create a `SUPERSEDES` edge to integrate and modernize the memory.
+  If a previously saved rule or knowledge is updated, simply save the latest state using `memory_save`. The backend applies configured deduplication and may record supersession when graph support is enabled. This is not an exactly-once or guaranteed update contract.
 </memory_rules>
 
 <constraints>
-- Never ask the user "Should I save this to memory?". Execute `memory_save` autonomously and silently at your own discretion. Keep your responses to the user focused on task completion or the main topic.
+- Within an already authorized selective memory configuration, perform routine `memory_save` autonomously. This does not grant approval for a new destination, project, credential or data category; skip or obtain approval when authorization is missing. Keep your responses to the user focused on task completion or the main topic.
 - In ambiguous cases where information is lacking or judgment is difficult, do not guess. It is better to skip saving than to pollute the long-term memory with uncertain noise.
 </constraints>
 
@@ -61,7 +61,7 @@ After calling `memory_save` or `session_flush`, perform a self-verification usin
 1. **Justification for Tool Call:**
    - [ ] Does it meet the trigger conditions?
          - memory_save: Post-instruction completion or failure-to-success transition.
-         - session_flush: Reaching 8,000 characters.
+         - session_flush: Exposed local stdio tool, authorized log/destination, and reaching 8,000 characters.
    - [ ] For memory_save: Does it follow the format requirements?
          - Semantic: `[🧠 Semantic]` prefix + "Subject" & "Fact/Rule/Value" pair.
          - Procedural: `[🕒 Procedural]` prefix + "Trigger" & "Numbered Steps" pair.

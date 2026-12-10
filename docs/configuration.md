@@ -169,8 +169,9 @@ warning log.
 
 ## 14. Remote MCP (`context-store-remote` only)
 
-These variables are used only by the opt-in remote entry point. The stdio
-server (`context-store`) does not act on them. See
+These settings control the opt-in remote entry point, not bootstrap's package-source
+flag `--source remote`. The stdio server does not act on them, subject to shared
+validation below. See
 [remote-mcp.md](remote-mcp.md).
 
 > [!IMPORTANT]
@@ -193,14 +194,15 @@ server (`context-store`) does not act on them. See
 | `REMOTE_ALLOWED_ORIGINS` | (empty) | No | Comma-separated `Origin` allow-list; requests with other origins get 403. |
 | `REMOTE_MAX_CONCURRENT_REQUESTS` | `8` | No | Concurrent tool calls; beyond it the call returns `busy`. |
 | `REMOTE_REQUEST_TIMEOUT_SECONDS` | `30` | No | Per-call deadline; beyond it the call returns `timeout` (save outcome unknown). |
-| `REMOTE_MAX_REQUEST_BODY_BYTES` | `262144` | No | Larger request bodies get HTTP 413. |
+| `REMOTE_MAX_REQUEST_BODY_BYTES` | `262144` | No | Minimum 1024 bytes; larger bodies than the configured limit get HTTP 413. |
 | `REMOTE_SHUTDOWN_GRACE_SECONDS` | `50` | No | Total shutdown budget; must be at least `REMOTE_REQUEST_TIMEOUT_SECONDS + 8`. |
 | `REMOTE_MODEL_REVISION` | (empty) | Yes | Must equal the `revision` in the model's `chronos-model.json`. |
 
 Remote mode also requires `STORAGE_BACKEND=sqlite`, `CACHE_BACKEND=inmemory`,
 `EMBEDDING_PROVIDER=local-model` with `LOCAL_MODEL_NAME` set to an absolute
 local model directory, and refuses `LOG_LEVEL=DEBUG`. `HF_HUB_OFFLINE` and
-`TRANSFORMERS_OFFLINE` are forced to `1`.
+`TRANSFORMERS_OFFLINE` must be unset or `1`; conflicting values are rejected.
+The runtime sets both to `1`. Use a dedicated remote environment.
 
 ## 15. Context Store Hook (`agent_turn_hook.py`)
 

@@ -184,7 +184,8 @@ async def test_strict_search_raises_on_source_failure(failing: str) -> None:
     keyword = MagicMock()
     vector.search = AsyncMock(return_value=[])
     keyword.search = AsyncMock(return_value=[])
-    locals()[failing].search.side_effect = RuntimeError("storage down")
+    sources = {"vector": vector, "keyword": keyword}
+    sources[failing].search.side_effect = RuntimeError("storage down")
     pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
     pipeline.vector_search = vector
     pipeline.keyword_search = keyword

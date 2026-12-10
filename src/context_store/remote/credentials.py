@@ -183,7 +183,8 @@ class CredentialRegistry:
         async with self._lock:
             status = self._refresh_locked()
             if status is not self._status:
-                logger.warning("credential registry status: %s", status.value)
+                # Only the fixed RegistryStatus code is logged, never registry content.
+                logger.warning("registry status changed: %s", status.value)
             self._status = status
             return status
 

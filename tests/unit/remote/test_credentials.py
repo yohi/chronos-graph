@@ -173,7 +173,8 @@ async def test_permission_change_detected_without_content_change(reg_path: Path)
     """S2: chmod は mtime/size を変えないため、内容キャッシュに依存せず毎回検査する。"""
     registry = make_registry(reg_path)
     assert await registry.refresh() is RegistryStatus.VALID
-    os.chmod(reg_path, 0o662)  # noqa: S103 - insecure on purpose
+    # Deliberately insecure mode: the test proves such a registry is rejected.
+    os.chmod(reg_path, 0o662)  # noqa: S103  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     assert await registry.refresh() is RegistryStatus.INSECURE_PERMISSIONS
     os.chmod(reg_path, 0o440)
     assert await registry.refresh() is RegistryStatus.VALID

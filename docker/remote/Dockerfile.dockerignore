@@ -1,0 +1,8 @@
+# Allow-list build context for docker/remote/Dockerfile (BuildKit per-Dockerfile ignore).
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!docker/remote/download_model.py
+**/__pycache__

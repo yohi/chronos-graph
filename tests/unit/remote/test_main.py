@@ -204,11 +204,14 @@ def test_serve_installs_log_boundary_before_serve(
         patch.object(
             remote_main, "install_remote_logging", side_effect=lambda level: order.append(level)
         ),
+        patch.object(
+            remote_main, "_check_registry", side_effect=lambda p: order.append("registry")
+        ),
         patch.object(remote_main, "_serve", side_effect=lambda s: order.append("serve")),
     ):
         code, _, _ = run_main([], capsys)
     assert code == 0
-    assert order == ["INFO", "serve"]
+    assert order == ["INFO", "registry", "serve"]
 
 
 def test_backup_command_writes_consistent_copy(

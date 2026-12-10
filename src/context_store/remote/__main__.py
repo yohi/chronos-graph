@@ -78,13 +78,13 @@ def _cmd_serve() -> int:
         enforce_offline_env(os.environ)
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
         validate_remote_settings(settings)
+        # The log boundary is in place before anything that may log is run or imported.
+        install_remote_logging(settings.log_level)
         _check_registry(Path(settings.remote_credentials_file))
     except RemoteConfigError as e:
         return _fail(str(e))
     except ValidationError:
         return _fail("invalid configuration")
-    # The log boundary is in place before anything that may log payloads is imported.
-    install_remote_logging(settings.log_level)
     _serve(settings)
     return 0
 

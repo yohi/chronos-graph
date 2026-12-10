@@ -460,16 +460,22 @@ Strategy selection patterns:
 
 ### 5.3 Search engines
 
+<a id="vector-searchpgvector"></a>
+
 #### Vector Search (pgvector)
 
 - HNSW approximate nearest-neighbor search using cosine similarity.
 - Threshold: `similarity ≥ 0.70`.
 - Only active memories (`archived_at IS NULL`).
 
+<a id="keyword-searchpostgresql-fts"></a>
+
 #### Keyword Search (PostgreSQL FTS)
 
 - Japanese full-text search with pg_bigm or pgroonga.
 - Effective for proper nouns, code snippets and error messages.
+
+<a id="graph-traversalneo4j"></a>
 
 #### Graph Traversal (Neo4j)
 
@@ -2287,7 +2293,7 @@ DEFAULT_PROFILE = "lite"
 **Lite image (lite.Dockerfile):**
 
 - Base python:3.12-slim and multistage node:22.11.0-slim (no curl-piped-to-bash).
-- Pin uv 0.5.0, Node.js 22 LTS, pnpm 9.15.4 (via corepack).
+- Pin uv 0.5.0, Node.js 22 LTS, pnpm 9.15.4 (via corepack), as recorded in the original sandbox design.
 - No build-essential, git or gcc.
 - Non-root sandbox user (UID 1000).
 - venv: UV_PROJECT_ENVIRONMENT=/tmp/.venv (ephemeral, avoids permission issues).
@@ -2505,8 +2511,8 @@ agent-assets/
 
 - The sentinel is exactly `owner=chronosgraph\nformat=1\n` (28 bytes).
   A format mismatch is a collision, not evidence of ownership.
-- minimal-instructions.md retains render tokens {{BUNDLE_SHA256}},
-  {{INGESTION_MODE}}, and {{SAVE_MODE_RULE}}; replace all at synchronization.
+- minimal-instructions.md retains render tokens `{{BUNDLE_SHA256}}`,
+  `{{INGESTION_MODE}}`, and `{{SAVE_MODE_RULE}}`; replace all at synchronization.
   Never install unresolved tokens.
 - Old system-prompt templates under docs/agent-prompts/ were removed.
   Only regression fixtures for legacy detection remain in

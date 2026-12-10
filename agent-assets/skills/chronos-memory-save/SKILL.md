@@ -65,7 +65,7 @@ After calling `memory_save` or `session_flush`, perform a self-verification usin
    - [ ] For memory_save: Does it follow the format requirements?
          - Semantic: `[🧠 Semantic]` prefix + "Subject" & "Fact/Rule/Value" pair.
          - Procedural: `[🕒 Procedural]` prefix + "Trigger" & "Numbered Steps" pair.
-   - [ ] For session_flush: Is the full log passed to `conversation_log`?
+   - [ ] For authorized local session_flush: Is the intended log passed to `conversation_log`?
 
 2. **Summary Self-Containment:**
    - [ ] Can the saved text be understood on its own without referring to context or history?

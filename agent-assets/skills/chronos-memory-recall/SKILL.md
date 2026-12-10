@@ -20,7 +20,7 @@ When starting or advancing a task, actively invoke the `memory_search` tool acco
 2. **How to Search (Tool Usage):**
    - Use only tools and arguments actually advertised by the configured server, within the authorized project and tool scope.
    - Remote exposes only scoped `memory_search` and `memory_save`. Omit `project` to use the credential-bound project, or supply its exact authorized identity. Never use `.`, path aliases, inferred repository names or another project. Do not send `memory_type` or other unsupported arguments.
-   - Primary: `memory_search` with a natural-language `query` describing what you need, scoped by `project`, with `top_k` (default 10).
+   - Primary: `memory_search` with a natural-language `query` describing what you need, scoped as above, with `top_k` (default 10).
    - Optional (local stdio, only if advertised and applicable): `memory_search_graph` to follow relationships from a starting point when a single query is insufficient.
    - Optional (local stdio, only if advertised): `memory_stats` at session start to check whether any memory exists for this project before searching.
 
@@ -28,7 +28,7 @@ When starting or advancing a task, actively invoke the `memory_search` tool acco
    Recall must be observable, exactly as saving is a visible tool call. After searching:
    - If relevant memories are found, briefly state which recalled facts/procedures you are applying, then use them.
    - If nothing relevant is found, state that no relevant memory exists and proceed.
-   Never silently skip recall — the user should always be able to see that memory was consulted.
+   If the authorized tool or project is unavailable, or retrieval fails, report that limitation; do not report it as an empty search. Never silently skip recall.
 
 4. **Ground, Don't Blindly Trust:**
    Treat recalled memories as strong priors, not absolute truth. Verify against the current codebase/state before relying on them; a memory may have been superseded. Prefer newer memories when they conflict with older ones.

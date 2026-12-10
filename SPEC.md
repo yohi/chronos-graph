@@ -27,104 +27,121 @@ The historical rename did not itself require config or database changes. It
 does not waive version-specific migration requirements; see [Migration](docs/migration.md)
 and [CHANGELOG.md](CHANGELOG.md).
 
-## 1. 製品概要
+<a id="1-製品概要"></a>
 
-### 1.1 目的
+## 1. Product overview
 
-AIエージェント（Claude Code / Gemini CLI / Cursor 等）にセッションを跨いだ永続的な
-長期記憶を提供する Model Context Protocol (MCP) サーバー。
+<a id="11-目的"></a>
 
-### 1.2 ターゲット
+### 1.1 Purpose
 
-- 個人開発者によるセルフホスト運用
-- 複数のAIエージェントからの共有利用
+Provide persistent, session-spanning long-term memory to AI agents (Claude Code,
+Gemini CLI, Cursor, and others) through the Model Context Protocol (MCP).
 
-### 1.3 コア機能
+<a id="12-ターゲット"></a>
 
-| 機能 | 概要 |
-|---|---|
-| 多層記憶 | [📜 Episodic]（経験）・[🧠 Semantic]（知識）・[🕒 Procedural]（手順）の自動分類 |
-| ハイブリッド検索 | ベクトル検索 + キーワード検索 + グラフ推論を RRF で統合 |
-| 自動クリーンアップ | 時間減衰・重複排除・自動アーカイブによる記憶ライフサイクル管理 |
-| 多様な入力ソース | 会話ログ自動取り込み・手動登録・URL ドキュメント取り込み |
-| 埋め込みプロバイダー抽象化 | OpenAI / ローカルモデル / LiteLLM / カスタム API を設定で切り替え |
-| RL 拡張ポイント | 将来の強化学習統合に向けたインターフェース設計 |
+### 1.2 Target users
+
+- Individual developers operating self-hosted infrastructure.
+- Multiple AI agents sharing authorized memory.
+
+<a id="13-コア機能"></a>
+
+### 1.3 Core capabilities
+
+| Capability | Description |
+| --- | --- |
+| Multi-layer memory | Automatic classification into episodic (experience), semantic (knowledge), and procedural (workflow) memory |
+| Hybrid retrieval | Vector, keyword, and optional graph results fused using RRF |
+| Automatic cleanup | Temporal decay, deduplication, and automatic archiving |
+| Input sources | Automatic conversation-log ingestion, manual registration, and URL documents (local stdio surface) |
+| Embedding abstraction | Configurable OpenAI, local model, LiteLLM, and custom API providers in local mode |
+| Policy extension points | Interfaces for future reinforcement learning; no learned policy is implied |
+| Remote MCP | Explicitly enabled private, authenticated save/search pilot; see §7.1.1 |
 
 ---
 
-## 2. アーキテクチャ
+<a id="2-アーキテクチャ"></a>
 
-### 2.1 アーキテクチャパターン
+## 2. Architecture
 
-**Pipeline-oriented architecture.** The Orchestrator coordinates ingestion, retrieval and lifecycle. The following diagram describes local stdio and the shared core. Remote owns a separate FastMCP/ASGI runtime, credential registry, strict dispatcher and work limiter, without exposing the local administrative or batch tools.
+<a id="21-アーキテクチャパターン"></a>
+
+### 2.1 Architecture pattern
+
+**Pipeline-oriented architecture.** The Orchestrator coordinates ingestion,
+retrieval and lifecycle. The two entry points reuse the shared core, but do
+not expose the same tool or authorization surface.
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│                    MCP Server (FastMCP)                       │
-│                                                               │
-│  ツール一覧:                                                   │
-│  ├─ memory_save                 └─ session_flush              │
-│  ├─ memory_search                                             │
-│  ├─ memory_save_url                                           │
-│  └─ ...                                                       │
-│                                                               │
-│  ┌─────────────────────────────────────────────────────────┐ │
-│  │                    Orchestrator                          │ │
-│  │                                                          │ │
-│  │  ┌──────────────┐  ┌──────────────┐                     │ │
-│  │  │  Ingestion   │  │   Batch      │                     │ │
-│  │  │  Pipeline    │  │   Processor  │                     │ │
-│  │  └──────┬───────┘  └──────┬───────┘                     │ │
-│  │         │                 │                              │ │
-│  │         │    ┌────────────┘                              │ │
-│  │         │    │  ┌───────────────┐                        │ │
-│  │         │    │  │ Task Registry │                        │ │
-│  │         │    │  └───────────────┘                        │ │
-│  │         │    │                                           │ │
-│  │  ┌──────┴────┴──────────────────────────────────────┐   │ │
-│  │  │            Storage Layer (抽象)                    │   │ │
-│  │  └──────────────────────────────────────────────────┘   │ │
-│  └─────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────┘
+Local client (stdio)
+  -> context-store / FastMCP
+       -> local tools and resources (including batch ingestion)
+
+Authorized remote client (Streamable HTTP)
+  -> context-store-remote / separate FastMCP + ASGI
+       -> request guard, credential registry, strict dispatcher, work limiter
+       -> memory_save / memory_search only
+
+Both entry points
+  -> ChronosServer / Orchestrator
+       -> Ingestion Pipeline / BatchProcessor / TaskRegistry (local batch)
+       -> Retrieval Pipeline
+       -> Lifecycle Manager
+       -> Embedding / Storage / Graph / Cache abstractions
 ```
 
-### 2.2 バックエンド構成
+The remote entry point owns its process lifecycle and uses the restricted
+configuration in [docs/remote-mcp.md](docs/remote-mcp.md).
 
-| コンポーネント | 役割 | 障害時の挙動 | スキーマ管理 |
-|---|---|---|---|
-| SQLite + sqlite-vec | デフォルトの軽量DB。記憶本体・メタデータ・ベクトル・内部グラフ | 障害時は全機能停止 | 自動マイグレーション（SQLベース） |
-| PostgreSQL 16 + pgvector | 本番向けDB。記憶本体・メタデータ・ベクトル・FTS | 障害時は全機能停止 | 自動マイグレーション（SQLベース） |
-| Supabase (PostgREST) | HTTPS 経由のクラウド PostgreSQL バックエンド | 通信障害時はリトライ後 fail-soft/fail-fast を分類 | Supabase CLI 管理の SQL マイグレーション |
-| Neo4j 5.x / Aura | PostgreSQL および Supabase 構成時の外部グラフDB。記憶間のリレーションシップ | 障害時はグラフ検索をスキップして継続。非同期モード時はワーカーがリトライ | (スキーマレス/Cypher初期化) |
-| Redis 7.x | 任意のキャッシュ。検索結果・埋め込みベクトル | 障害時はキャッシュなしで継続 | (キーベース) |
+<a id="22-バックエンド構成"></a>
 
-### 2.3 実装言語・フレームワーク
+### 2.2 Backend configuration
 
-| カテゴリ | 技術 |
-|---|---|
-| 言語 | Python 3.12+ |
-| MCP フレームワーク | FastMCP |
-| SQLite ドライバ | aiosqlite + sqlite-vec |
-| PostgreSQL ドライバ | asyncpg |
-| Supabase ドライバ | supabase-py / PostgREST |
-| Neo4j ドライバ | neo4j-python-driver (async) |
-| 日本語 FTS | PostgreSQL: pg_bigm または pgroonga / SQLite: LIKE・sqlite-vec 併用 |
-| 埋め込み（ローカル） | sentence-transformers |
-| 設定管理 | pydantic-settings |
-| テスト | pytest + pytest-asyncio |
-| コンテナ | Docker Compose |
+The following describes local backend capabilities. Remote is restricted to
+SQLite, in-memory cache and offline local embedding.
+
+| Component | Role | Failure behavior | Schema management |
+| --- | --- | --- | --- |
+| SQLite + sqlite-vec | Default lightweight database for memories, metadata, vectors and internal graph | Database failure stops operations | Automatic SQL migrations |
+| PostgreSQL 16 + pgvector | Database for memories, metadata, vectors and FTS | Database failure stops operations | Automatic SQL migrations |
+| Supabase (PostgREST) | Cloud PostgreSQL backend over HTTPS | Classify communication failures as fail-soft or fail-fast after retries | SQL migrations managed by Supabase CLI |
+| Neo4j / Aura | External graph for PostgreSQL and Supabase; memory relationships | Local retrieval may skip graph search; async worker retries | Schema-less / Cypher initialization |
+| Redis | Optional cache for search results and vectors | Operate without cache when the configured runtime supports degradation | Key-based |
+
+<a id="23-実装言語フレームワーク"></a>
+
+### 2.3 Implementation technologies
+
+| Category | Technology |
+| --- | --- |
+| Language | Python 3.12+ |
+| MCP framework | FastMCP |
+| SQLite driver | aiosqlite + sqlite-vec |
+| PostgreSQL driver | asyncpg |
+| Supabase driver | supabase-py / PostgREST |
+| Neo4j driver | neo4j-python-driver (async) |
+| Japanese full-text search | PostgreSQL: pg_bigm or pgroonga / SQLite: LIKE with sqlite-vec |
+| Local embedding | sentence-transformers |
+| Configuration | pydantic-settings |
+| Tests | pytest + pytest-asyncio |
+| Containers | Docker Compose |
 
 ---
 
-## 3. データモデル
+<a id="3-データモデル"></a>
 
-### 3.1 Memory エンティティ（PostgreSQL）
+## 3. Data model
+
+<a id="31-memory-エンティティpostgresql"></a>
+
+### 3.1 Memory entity (PostgreSQL)
 
 ```python
 class MemoryType(str, Enum):
-    EPISODIC = "episodic"       # イベント・会話の記録
-    SEMANTIC = "semantic"       # 事実・知識・定義
-    PROCEDURAL = "procedural"   # 手順・ワークフロー・スキル
+    EPISODIC = "episodic"       # Event or conversation records
+    SEMANTIC = "semantic"       # Facts, knowledge, definitions
+    PROCEDURAL = "procedural"   # Procedures, workflows, skills
 
 class SourceType(str, Enum):
     CONVERSATION = "conversation"
@@ -132,70 +149,92 @@ class SourceType(str, Enum):
     URL = "url"
 ```
 
-| フィールド | 型 | 説明 |
-|---|---|---|
-| `id` | UUID | 主キー |
-| `content` | text | 記憶の本文 |
-| `memory_type` | MemoryType | 自動分類された記憶の種別 |
-| `source_type` | SourceType | 入力ソースの種別 |
-| `source_metadata` | jsonb | ソース固有情報（agent名, URL, プロジェクトパス等） |
-| `embedding` | vector | 埋め込みベクトル（次元数はプロバイダー依存） |
-| `importance_score` | float | 重要度スコア（0.0 - 1.0） |
-| `semantic_relevance` | float | 最終検索時の文脈的関連度スコア（0.0 - 1.0, 初期値: 0.5。初回検索前は中立値として扱う） |
-| `access_count` | int | 検索で返却された回数 |
-| `last_accessed_at` | timestamp | 最終アクセス日時 |
-| `created_at` | timestamp | 作成日時 |
-| `updated_at` | timestamp | 更新日時 |
-| `archived_at` | timestamp? | アーカイブ日時（NULL = Active） |
-| `tags` | text[] | プロジェクトタグ等 |
-| `project` | text? | プロジェクト識別子。MCP ツール受け口で自動正規化される。入力が `.` の場合だけ、現在の Git リポジトリルートのディレクトリ名に解決する。それ以外の入力は filesystem や Git ルートへ解決せず、文字列上の basename を採用して前後の空白を除去、末尾の `/` を取り除き、小文字化する。区切り文字を含まない単純名はそのまま小文字化する。例: `.` → 現在の Git リポジトリ名、`/home/user/repo` → `repo`、`/path/to/chronos-graph` → `chronos-graph`、`  DotFiles-AI/ ` → `dotfiles-ai`、`sibyl` → `sibyl`。 |
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | UUID | Primary key |
+| `content` | text | Memory content |
+| `memory_type` | MemoryType | Automatically classified memory type |
+| `source_type` | SourceType | Input source type |
+| `source_metadata` | jsonb | Source-specific details such as agent name, URL or project path |
+| `embedding` | vector | Embedding vector; dimension depends on provider |
+| `importance_score` | float | Importance score (0.0–1.0) |
+| `semantic_relevance` | float | Contextual relevance from the last search (0.0–1.0); initial neutral value 0.5 before the first search |
+| `access_count` | int | Number of times returned by search |
+| `last_accessed_at` | timestamp | Last access |
+| `created_at` | timestamp | Creation time |
+| `updated_at` | timestamp | Last update |
+| `archived_at` | timestamp? | Archive time; NULL means active |
+| `tags` | text[] | Tags, including project-related tags |
+| `project` | text? | Project identity; transport-specific input contract below |
 
-### 3.2 インデックス
+For local stdio, the MCP entry point normalizes project input. Only `.` resolves
+to the current Git repository root directory name. Other input is not resolved
+against the filesystem or Git root: use the string basename after trimming
+whitespace and trailing slashes, and lowercase it. A simple name is lowercased
+without filesystem resolution. Examples: `.` → current Git repository name,
+`/home/user/repo` → `repo`, `/path/to/chronos-graph` → `chronos-graph`,
+`  DotFiles-AI/ ` → `dotfiles-ai`, `sibyl` → `sibyl`.
 
-| インデックス | 種別 | 対象 |
-|---|---|---|
-| HNSW | ベクトル近傍探索 | `embedding` カラム |
-| pg_bigm / pgroonga | 日本語全文検索 | `content` カラム |
-| B-tree | フィルタ用 | `memory_type`, `source_type`, `archived_at`, `project` |
-| GIN | 配列検索用 | `tags` カラム |
+Remote does not use local normalization or path inference. Its effective
+project is the single identity bound to the credential; the dispatcher
+rejects nonmatching supplied identities. The exact rule is defined in the
+[remote contract](docs/remote-mcp.md).
 
-### 3.3 グラフモデル（Neo4j）
+<a id="32-インデックス"></a>
 
-ノード:
+### 3.2 Indexes
+
+| Index | Type | Target |
+| --- | --- | --- |
+| HNSW | Vector nearest-neighbor search | `embedding` |
+| pg_bigm / pgroonga | Japanese full-text search | `content` |
+| B-tree | Filtering | `memory_type`, `source_type`, `archived_at`, `project` |
+| GIN | Array search | `tags` |
+
+<a id="33-グラフモデルneo4j"></a>
+
+### 3.3 Graph model (Neo4j)
+
+Node:
 
 ```text
 (:Memory {id: UUID, memory_type: string})
 ```
 
-リレーションシップ（4カテゴリ）:
+Relationships (four categories):
 
-| カテゴリ | エッジタイプ | プロパティ | 説明 |
-|---|---|---|---|
-| 意味的 | `SEMANTICALLY_RELATED` | `score: float` | ベクトル類似度に基づく概念的関連 |
-| 時間的 | `TEMPORAL_NEXT` | `time_delta_hours: int` | 同一セッション/プロジェクト内の時系列 |
+| Category | Edge type | Properties | Description |
+| --- | --- | --- | --- |
+| Semantic | `SEMANTICALLY_RELATED` | `score: float` | Conceptual relationship based on vector similarity |
+| Temporal | `TEMPORAL_NEXT` | `time_delta_hours: int` | Chronological order within session/project |
 | | `TEMPORAL_PREV` | `time_delta_hours: int` | |
-| 因果的 | `CAUSED_BY` | `confidence: float` | 原因と結果（将来のRL拡張） |
+| Causal | `CAUSED_BY` | `confidence: float` | Cause and effect (future RL extension) |
 | | `RESULTED_IN` | `confidence: float` | |
-| 構造的 | `REFERENCES` | — | 明示的な参照（URL, ファイルパス） |
-| | `DEPENDS_ON` | — | 依存関係 |
-| | `CONTRADICTS` | `detected_at: timestamp` | 矛盾する情報（将来の概念ドリフト検出） |
-| | `SUPERSEDES` | — | 新情報による旧情報の置換 |
-| | `CHUNK_NEXT` | — | 同一ドキュメント内のチャンクの連続性（前→後） |
-| | `CHUNK_PREV` | — | 同一ドキュメント内のチャンクの連続性（後→前） |
+| Structural | `REFERENCES` | — | Explicit reference (URL, file path) |
+| | `DEPENDS_ON` | — | Dependency |
+| | `CONTRADICTS` | `detected_at: timestamp` | Conflicting information (future concept-drift detection) |
+| | `SUPERSEDES` | — | New information replaces old information |
+| | `CHUNK_NEXT` | — | Consecutive chunks within one document (previous to next) |
+| | `CHUNK_PREV` | — | Consecutive chunks within one document (next to previous) |
 
-### 3.4 記憶の自動分類ルール
+<a id="34-記憶の自動分類ルール"></a>
 
-LLM は使用しない（トークン消費ゼロの原則）。
-現行実装ではルールベース（キーワード・構文パターン）のスコアリングのみで分類する。埋め込みプロトタイプ比較は未実装の拡張候補とする。
+### 3.4 Automatic memory classification
 
-| 種別 | 分類シグナル |
-|---|---|
-| Episodic | 過去形動詞（「〜した」「〜を決めた」）、会話ログ由来、タイムスタンプ参照 |
-| Semantic | 定義表現（「〜とは」「〜の仕様は」）、ドキュメント/URL 由来、概念説明 |
-| Procedural | 手順表現（「〜する方法」「手順：」「1. 2. 3.」）、コマンド列、ステップ構造 |
+Do not use an LLM (zero token-consumption principle). Current classification
+uses only rule-based keyword and syntax-pattern scoring. Comparing embedding
+prototypes is an unimplemented extension candidate.
 
-上記のいずれのルール・パターンにも合致しない曖昧な入力に対する**フォールバック（デフォルト）の MemoryType は `EPISODIC`** とする。
-その際、フォールバックされた記憶ノードはノイズ（不要な相槌など）である可能性が高いため、デフォルトの `importance_score` に対してペナルティ（例: 0.5倍の係数を掛けるなど）を適用し、検索結果の上位に浮上するのを防ぐロジックを追加すること。
+| Type | Classification signals |
+| --- | --- |
+| Episodic | Past-tense verbs (e.g. Japanese "〜した", "〜を決めた"), conversation logs, timestamp references |
+| Semantic | Definitions (e.g. "〜とは", "〜の仕様は"), documents/URLs, conceptual explanations |
+| Procedural | Procedure expressions (e.g. "〜する方法", "手順：", "1. 2. 3."), command sequences, step structures |
+
+The fallback MemoryType for ambiguous input matching none of these rules or
+patterns is `EPISODIC`. Such inputs may be noise (e.g. unnecessary backchannel
+utterances); apply a penalty to the default `importance_score` (for example a
+0.5 multiplier) to prevent them from dominating search results.
 
 ---
 
@@ -627,170 +666,183 @@ MCP revision 2026-07-28 are outside pilot scope.
 Sections 7.2–7.4 describe **local stdio** unless explicitly stated otherwise.
 Remote tool schemas and failure semantics are in the dedicated contract.
 
-### 7.2 ツール一覧
+<a id="72-ツール一覧"></a>
 
-Local stdio exposes eight tools (including `session_flush` in §4) and two resources (§7.3).
+### 7.2 Local stdio tools
 
-#### `memory_save` — 記憶の保存
+Local stdio exposes eight tools (including `session_flush` in §4) and two
+resources (§7.3).
 
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `content` | str | ✅ | — | 記憶する内容 |
-| `source` | str | — | `"conversation"` | `"conversation"` / `"manual"` / `"url"` |
-| `project` | str? | — | None | プロジェクトタグ |
-| `tags` | list[str] | — | [] | 追加タグ（制約：要素最大長50、`^[a-zA-Z0-9_-]+$`） |
-| `importance` | float? | — | None | 重要度ヒント（None なら自動） |
+#### `memory_save` — Save memory
 
-記憶種別（episodic/semantic/procedural）は自動分類される。
-重複する記憶が存在する場合は自動的に統合される。
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `content` | str | Yes | — | Content to remember |
+| `source` | str | No | `"conversation"` | `"conversation"` / `"manual"` / `"url"` |
+| `project` | str? | No | None | Project tag |
+| `tags` | list[str] | No | [] | Additional tags; maximum 50 characters per element, pattern `^[a-zA-Z0-9_-]+$` |
+| `importance` | float? | No | None | Importance hint (None means automatic) |
 
-**互換性 / 移行への注意**: `source` フィールドの既定値が以前の値から `"conversation"` に変更されました。そのため、既存API利用時の既定挙動が変化する可能性があります。既存クライアントで明示的な挙動を維持したい場合は、明示的に `source: "manual"` などを設定して対処してください。
+Memory type (episodic, semantic, procedural) is classified automatically.
+Existing duplicates are processed by the deduplication contract in §4.4.
 
-#### `memory_save_url` — URL からの取り込み
+**Compatibility:** The default `source` changed to `"conversation"` from its
+earlier value. Existing clients relying on a particular behavior should
+specify it explicitly, e.g. `source: "manual"`.
 
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `url` | str | ✅ | — | 取り込む URL |
-| `project` | str? | — | None | プロジェクトタグ |
-| `tags` | list[str] | — | [] | 追加タグ（制約：要素最大長50、`^[a-zA-Z0-9_-]+$`） |
+#### `memory_save_url` — Ingest a URL
 
-URL のコンテンツを取得し、Markdown 変換後にチャンク分割して記憶として保存する。
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `url` | str | Yes | — | URL to ingest |
+| `project` | str? | No | None | Project tag |
+| `tags` | list[str] | No | [] | Additional tags; maximum 50 characters per element, pattern `^[a-zA-Z0-9_-]+$` |
 
-**セキュリティ制約（SSRF 対策）:**
+Fetch URL content, convert to Markdown, split into chunks, and save memories.
 
-`memory_save_url` は任意 URL への HTTP リクエストを発行するため、
-SSRF（Server-Side Request Forgery）を防ぐ以下の制約を**必須**で適用する:
+**Security constraints (SSRF protection):** URL ingestion sends HTTP requests
+to arbitrary URLs, so enforce the following controls. Configurable defaults
+are owned by [Configuration Reference](docs/configuration.md#13-url-fetch-ssrf-protection).
 
-| 制約 | 値 |
-|---|---|
-| 許可スキーム | `http`, `https` のみ |
-| プライベート IP | デフォルト拒否（`ALLOW_PRIVATE_URLS=true` で解除可） |
-| リダイレクト | 最大 3 回 |
-| レスポンスサイズ | 最大 10 MB（ストリーミング受信による到達時即時中断） |
-| タイムアウト | 30 秒 |
-| 許可 Content-Type（既定） | `text/*`, `application/json`（`URL_ALLOWED_CONTENT_TYPES`） |
+| Constraint | Default |
+| --- | --- |
+| Allowed schemes | `http`, `https` only |
+| Private IPs | Denied by default; explicit `ALLOW_PRIVATE_URLS=true` can override |
+| Redirects | At most 3 |
+| Response size | At most 10 MB; abort streaming immediately when exceeded |
+| Timeout | 30 seconds |
+| Content-Type | `text/*`, `application/json` |
 
-プライベート IP の判定対象:
+Private-address checks include `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `::1`, `fc00::/7`, and `169.254.0.0/16` (link-local /
+cloud metadata). This protects a locally running MCP server from malicious
+access to local services and cloud metadata endpoints.
 
-- `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
-- `::1`, `fc00::/7`
-- `169.254.0.0/16`（リンクローカル / クラウドメタデータ）
+**DNS rebinding protection:**
 
-> **設計根拠**: MCP サーバーはユーザーのローカルマシンで稼働するため、
-> 悪意のある URL 指定によりクラウドメタデータエンドポイント（`169.254.169.254`）や
-> ローカルサービスにアクセスされるリスクがある。
+1. Resolve the URL hostname and obtain its IP addresses.
+2. Validate resolved addresses against the private-address policy.
+3. Connect to a validated IP while preserving the original hostname as TLS SNI
+   and requiring full certificate validation including hostname matching.
+   Refuse mismatches or failed validation.
+4. Send the HTTP request using the validated IP and TLS configuration, with the
+   original hostname as the Host header.
+5. Validate the response Content-Type against the configured allow-list as
+   soon as headers arrive, before streaming the body; abort on mismatch.
+6. Stream with `httpx` and track the cumulative size for every chunk. Abort
+   immediately once the configured limit (default 10 MB) is exceeded to avoid
+   process memory exhaustion and excessive network use.
+7. Repeat steps 1–6 for every redirect destination.
 
-**DNS リバインディング対策:**
+Use a custom transport to enforce DNS resolution, IP validation and hostname
+verification. Do not rewrite the URL to an IP address: that can change TLS SNI
+and HTTP Host and break certificate verification. Wrap
+`httpcore.AsyncNetworkBackend` so `connect_tcp` routes to the validated IP
+while the later `AsyncNetworkStream.start_tls(server_hostname=...)` retains
+the original hostname and strict certificate verification.
 
-DNS リバインディング攻撃（初回は公開 IP → TTL 切れ後にプライベート IP へ再バインド）を
-防ぐため、URLAdapter は以下の手順で HTTP リクエストを発行する:
+**Concurrency:** Concurrent URL requests have an HTTP timeout (default 30
+seconds) and could exhaust asynchronous workers and block lightweight calls
+such as search. Apply an `asyncio.Semaphore` with `URL_FETCH_CONCURRENCY`
+(default 3). Its scope is a server instance/process, not all processes on a
+host; independent Claude and Cursor processes can exceed the aggregate limit.
+Log that scope at DEBUG or INFO during initialization or first URL call and
+document it in the developer-facing docstring.
 
-1. URL のホスト名を DNS 解決し、解決された IP アドレスを取得
-2. 取得した IP がプライベート IP 空間に該当しないことを検証
-3. 検証済みの IP アドレスに対して直接接続する際、TLS ハンドシェイクにおいて `server_hostname` (SNI) に元のホスト名を設定し、かつ完全な証明書検証（ホスト名一致確認を含む）を強制する。証明書の不一致や検証失敗が発生した場合は接続を拒否する。
-4. 検証済みの IP と TLS 設定を使用して HTTP リクエストを発行（`Host` ヘッダーは元のホスト名を設定）
-5. レスポンスヘッダーの `Content-Type` が設定された許可リスト（既定は `text/*`, `application/json`）に含まれることを検証し、不一致の場合は接続を中断する（ボディのストリーミング開始前・ヘッダー受信直後に行うこと）
-6. コネクション確立後、レスポンスボディを `httpx` のストリーミングリクエスト (`stream`) で受信し、チャンクごとに受信累積サイズを監視する。10MB を超過した時点で直ちに通信を中断 (Abort) すること。これにより巨大ファイルによるプロセス側の OOM (メモリ枯渇) やネットワーク帯域の浪費を防止する。
-7. リダイレクト発生時は、遷移先 URL に対して手順 1-6 を再実行
+#### `memory_search` — Hybrid retrieval
 
-> **実装注記**: `httpx` のカスタム Transport を使用し、
-> DNS 解決、IP 検証、および IP 接続時のホスト名ベースの TLS 検証を強制的に実行する。
-> これにより、IP アドレスに対する証明書受け入れやホスト名検証の無効化を防止する。
-> **【重要な副作用と実装要件】**: 素朴にリクエストURLをIPアドレスに書き換えると、TLSのSNIやHTTPのHostヘッダまでがIPアドレスに切り替わり、証明書検証エラーやバイパスが発生する副作用があります。これを回避するため、`httpcore.AsyncNetworkBackend` をラップしたカスタムバックエンドを実装してください。このバックエンドの `connect_tcp` メソッドで検証済みのIPアドレスへルーティングを行うだけで、`httpcore` が後続で呼び出す `AsyncNetworkStream.start_tls(server_hostname=...)` により元のホスト名による厳格な証明書検証とSNIが自動的に維持されます。
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `query` | str | Yes | — | Search query |
+| `project` | str? | No | None | Project filter |
+| `memory_type` | str? | No | None | Memory-type filter (currently ignored) |
+| `top_k` | int | No | 10 | Result count |
+| `max_tokens` | int? | No | None | Maximum result tokens |
 
-**並行実行制限:**
+Weight vector, keyword and graph search based on query intent; fuse with RRF
+and temporal decay.
 
-複数の `memory_save_url` が同時に呼び出された場合、各リクエストが最大 30 秒の
-HTTP タイムアウトを持つため、非同期ワーカーが枯渇し他の軽量ツール（`memory_search` 等）の
-応答をブロックするリスクがある。これを防ぐため、`asyncio.Semaphore` による並行制限を適用する:
+**Current limitation (#377):** `memory_type` is accepted for API compatibility
+but is not connected to a RetrievalPipeline filter. A supplied value triggers
+a WARNING and does not affect results.
 
-> **注意 (Semaphore のスコープとロギング要件)**:
-> URLフェッチ用の `asyncio.Semaphore` はインスタンス（プロセス）レベルの排他制御です。
-> MCPサーバーが複数プロセスで起動された場合（例: Claude と Cursor がそれぞれ独立したプロセスとして起動している場合）、この Semaphore の制限はプロセス単位となり、システム全体の真の制限にはなりません。この制約を運用者が明確に認識できるよう、サーバー初期化時（または `memory_save_url` の初回呼び出し時）に、「現在のURLフェッチ制限はプロセススコープであり、マルチプロセス実行時は制限を超過する可能性がある」旨の `DEBUG` または `INFO` レベルのログを出力するコードを実装してください。また、開発者向けの Docstring にもこの制約を明記してください。
+#### `memory_search_graph` — Graph traversal search
 
-| パラメータ | デフォルト値 | 説明 |
-|---|---|---|
-| `URL_FETCH_CONCURRENCY` | 3 | 同時 URL 取得数の上限 |
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `query` | str | Yes | — | Query to locate seed memories |
+| `edge_types` | list[str]? | No | None | Requested edge types |
+| `depth` | int | No | 2 | Requested traversal depth |
+| `project` | str? | No | None | Project filter; runtime requires project |
 
-#### `memory_search` — ハイブリッド検索
+The intended dedicated traversal follows memory relationships and returns
+relationship information.
 
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `query` | str | ✅ | — | 検索クエリ |
-| `project` | str? | — | None | プロジェクトフィルタ |
-| `memory_type` | str? | — | None | 記憶種別フィルタ |
-| `top_k` | int | — | 10 | 返却件数 |
-| `max_tokens` | int? | — | None | 結果の最大トークン数 |
+**Current limitation (#378):** `GRAPH_ENABLED=true` is required. The dedicated
+path passing `edge_types` and `depth` to GraphTraversal is unimplemented.
+Non-default supplied filters produce a WARNING and fall back to standard
+hybrid search with `top_k=5`. Do not claim the requested traversal occurred.
 
-ベクトル検索・キーワード検索・グラフ検索をクエリ意図に基づいて自動重み付けし、
-RRF + 時間減衰で統合して結果を返す。
+#### `memory_delete` — Delete memory
 
-> **現行実装の制限**: `memory_type` 引数は API 互換性のため受け取るが、RetrievalPipeline 側のフィルタにはまだ接続されていない。指定時は WARNING ログを出し、検索結果には反映しない。
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `memory_id` | str | Yes | Memory ID to delete |
 
-#### `memory_search_graph` — グラフトラバーサル検索
+Delete from the active StorageAdapter; when graph is enabled, remove the
+corresponding node on a best-effort basis.
 
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `query` | str | ✅ | — | 起点を見つけるためのクエリ |
-| `edge_types` | list[str]? | — | None | 辿るエッジタイプの指定 |
-| `depth` | int | — | 2 | トラバーサルの深さ |
-| `project` | str? | — | None | プロジェクトフィルタ |
+#### `memory_prune` — Cleanup
 
-記憶のグラフ構造を辿って関連する記憶群を取得する。
-返却値にはリレーションシップ情報も含む設計とする。
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `older_than_days` | int | No | 90 | Select memories not accessed for at least this many days |
+| `dry_run` | bool | No | True | Return candidate count without deletion |
 
-> **現行実装の制限**: `memory_search_graph` は `GRAPH_ENABLED=true` のときのみ利用可能だが、`edge_types` と `depth` を GraphTraversal へ直接渡す専用経路は未実装。指定値がある場合は WARNING ログを出し、標準のハイブリッド検索（`top_k=5`）へフォールバックする。
+Explicit pruning currently executes only on SQLite; PostgreSQL and Supabase
+skip it as described in §6.
 
-#### `memory_delete` — 記憶の削除
+#### `memory_stats` — Statistics
 
-| 引数 | 型 | 必須 | 説明 |
-|---|---|---|---|
-| `memory_id` | str | ✅ | 削除対象の記憶 ID |
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | str? | No | None | Project filter; None means global |
 
-有効な StorageAdapter から削除し、GraphAdapter が有効な場合は対応ノードもベストエフォートで削除する。
-
-#### `memory_prune` — クリーンアップ
-
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `older_than_days` | int | — | 90 | この日数以上未アクセスの記憶を対象 |
-| `dry_run` | bool | — | True | true なら対象件数のみ返す |
-
-#### `memory_stats` — 統計情報
-
-| 引数 | 型 | 必須 | デフォルト | 説明 |
-|---|---|---|---|---|
-| `project` | str? | — | None | プロジェクトでフィルタ |
-
-総記憶数、種別内訳、DB 使用量、平均スコア等を返す。
+Return memory count, type breakdown, database usage, average scores and other
+statistics.
 
 ### 7.3 MCP Resources
 
-| URI | 説明 |
-|---|---|
-| `memory://stats` | システム全体の統計情報 |
-| `memory://projects` | 登録されているプロジェクト一覧 |
+| URI | Description |
+| --- | --- |
+| `memory://stats` | System-wide statistics |
+| `memory://projects` | Registered project list |
 
-### 7.4 エラーハンドリング
+<a id="74-エラーハンドリング"></a>
 
-統一されたエラーレスポンス:
+### 7.4 Error handling
+
+Unified storage error representation:
 
 ```python
 class StorageError:
-    code: str           # "NOT_FOUND" | "STORAGE_ERROR" | "EMBEDDING_ERROR" 等
-    message: str        # 人間が読めるエラーメッセージ
-    recoverable: bool   # リトライ可能か
+    code: str           # "NOT_FOUND" | "STORAGE_ERROR" | "EMBEDDING_ERROR" etc.
+    message: str        # Human-readable message
+    recoverable: bool   # Whether retry is possible
 ```
 
-Graceful Degradation:
+Graceful degradation in local mode:
 
-| 障害箇所 | 挙動 |
-|---|---|
-| Neo4j | グラフ検索をスキップ。ベクトル + キーワード検索のみで動作継続 |
-| Redis | キャッシュなしで直接 DB 検索 |
-| PostgreSQL | 全ツールがエラーを返す（マスター DB） |
-| SQLite | WAL TRUNCATE中などのロック競合時（`SQLITE_BUSY`等）、`StorageError(code="STORAGE_BUSY", recoverable=True)`を返しMCPクライアントにリトライを促す |
-| Supabase | 通信・接続エラーや `STORAGE_TIMEOUT`、500/502/503 (サーバー側エラー)、429 (Rate Limit) 等は Exponential Backoff リトライを前提とした Recoverable=True。一方、413 Payload Too Large、23505 (Unique Violation)、および 401/403 (認証・認可エラー) は Recoverable=False として直ちに fail-fast 停止 |
+| Failure | Behavior |
+| --- | --- |
+| Neo4j | Skip graph search and continue with vector and keyword retrieval |
+| Redis | Query database directly without cache |
+| PostgreSQL | All tools report errors (primary database) |
+| SQLite | During WAL TRUNCATE or other lock contention (e.g. SQLITE_BUSY), return `StorageError(code="STORAGE_BUSY", recoverable=True)` to prompt client retry |
+| Supabase | Communication/connection errors, STORAGE_TIMEOUT, HTTP 500/502/503 and 429 are recoverable with exponential backoff; HTTP 413, 23505 unique violation, and 401/403 authentication/authorization failures are nonrecoverable and fail fast |
+
+Remote uses its separate strict retrieval and fixed error contracts;
+[remote-mcp.md](docs/remote-mcp.md) is authoritative.
 
 ---
 

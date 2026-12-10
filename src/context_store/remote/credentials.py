@@ -189,29 +189,40 @@ class CredentialRegistry:
             return status
 
     def _refresh_locked(self) -> RegistryStatus:
+        # The file is opened on every call so that a registry that became
+        # unreadable fails closed even when its content signature is unchanged
+        # (chmod does not change mtime/size). Permissions, owner and the
+        # signature all come from fstat() of the opened file, so the checked
+        # file is the file that is read even across an atomic rename.
         try:
-            st = os.stat(self._path)
+            fd = os.open(self._path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
             self._invalidate(RegistryStatus.MISSING)
             return RegistryStatus.MISSING
         except OSError:
             self._invalidate(RegistryStatus.UNREADABLE)
             return RegistryStatus.UNREADABLE
-        # Permissions and owner are checked on every call (chmod/chown do not
-        # change the content signature).
-        if not self._permissions_ok(st):
-            return RegistryStatus.INSECURE_PERMISSIONS
-        signature = (st.st_ino, st.st_mtime_ns, st.st_size)
-        if signature == self._signature:
-            return self._content_status
-        try:
-            with open(self._path, "rb") as fh:
+        with open(fd, "rb", closefd=True) as fh:
+            try:
                 before = os.fstat(fh.fileno())
+            except OSError:
+                self._invalidate(RegistryStatus.UNREADABLE)
+                return RegistryStatus.UNREADABLE
+            if not stat.S_ISREG(before.st_mode):
+                self._invalidate(RegistryStatus.UNREADABLE)
+                return RegistryStatus.UNREADABLE
+            # Permissions and owner are checked on every call.
+            if not self._permissions_ok(before):
+                return RegistryStatus.INSECURE_PERMISSIONS
+            signature = (before.st_ino, before.st_mtime_ns, before.st_size)
+            if signature == self._signature:
+                return self._content_status
+            try:
                 data = fh.read()
                 after = os.fstat(fh.fileno())
-        except OSError:
-            self._invalidate(RegistryStatus.UNREADABLE)
-            return RegistryStatus.UNREADABLE
+            except OSError:
+                self._invalidate(RegistryStatus.UNREADABLE)
+                return RegistryStatus.UNREADABLE
         if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
             # Torn read: leave the signature unset so the next call retries.
             self._invalidate(RegistryStatus.MALFORMED)

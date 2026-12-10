@@ -292,3 +292,49 @@ def test_lookup_respects_expiry_clock(reg_path: Path) -> None:
     assert (
         registry.lookup(TOKEN_A, datetime(2027, 3, 31, tzinfo=UTC) + timedelta(seconds=1)) is None
     )
+
+
+@pytest.mark.asyncio
+async def test_unreadable_after_cached_valid_fails_closed(reg_path: Path) -> None:
+    """chmod は署名 (ino, mtime, size) を変えないが、読めなくなれば UNREADABLE にする。"""
+    registry = make_registry(reg_path)
+    assert await registry.refresh() is RegistryStatus.VALID
+    os.chmod(reg_path, 0o000)
+    try:
+        if os.access(reg_path, os.R_OK):  # root では読めてしまう
+            pytest.skip("running as a user that bypasses file permissions")
+        assert await registry.refresh() is RegistryStatus.UNREADABLE
+        assert registry.lookup(TOKEN_A, NOW) is None
+    finally:
+        os.chmod(reg_path, 0o440)
+    assert await registry.refresh() is RegistryStatus.VALID
+    assert registry.lookup(TOKEN_A, NOW) is not None
+
+
+@pytest.mark.asyncio
+async def test_permissions_checked_on_the_opened_file(
+    reg_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """パスの stat と open の間で差し替えられても、検査するのは実際に読むファイル。"""
+    registry = make_registry(reg_path)
+    insecure = reg_path.with_name("insecure.json")
+    insecure.write_text(json.dumps(registry_doc(cred("cred-b", TOKEN_B))))
+    # Deliberately insecure mode: the test proves such a registry is rejected.
+    os.chmod(insecure, 0o666)  # noqa: S103  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    real_open = os.open
+
+    def swapping_open(path: Any, flags: int, *args: Any) -> int:
+        if Path(path) == reg_path:
+            os.replace(insecure, reg_path)
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    assert await registry.refresh() is RegistryStatus.INSECURE_PERMISSIONS
+    assert registry.lookup(TOKEN_B, NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_non_regular_file_is_unreadable(reg_path: Path) -> None:
+    reg_path.unlink()
+    os.mkfifo(reg_path, 0o440)
+    assert await make_registry(reg_path).refresh() is RegistryStatus.UNREADABLE

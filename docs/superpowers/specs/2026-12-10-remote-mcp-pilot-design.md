@@ -538,14 +538,29 @@ Egress
 
 Stage D (Eternal admission) is outside this plan.
 
+## 8a. SDK security advisories (Task 1 evaluation)
+
+| Advisory | Affects 1.29.0 | Status in this design |
+| --- | --- | --- |
+| GHSA-fmmv-w9g8-j3gc (unbounded request bodies) | Partly: Streamable HTTP already capped (4 MiB) in 1.29.0; SSE and OAuth AS routes fixed in 1.29.1 | Not exposed: no SSE or OAuth AS routes are mounted; `max_request_body_size=262144` plus the request guard cap bodies before parsing (tests `test_sdk_body_limit_returns_413`, request guard 413) |
+| GHSA-84m7-p3x7-pcfv (stateful session accumulation) | Only in stateful mode | Not affected: `stateless_http=True`; test asserts no server instances are retained |
+| GHSA-w4fh-qvv9-3v23 (token audience not checked) | Only with a shared authorization server | Not affected: tokens are server-local registry hashes, never issued by an authorization server shared with other services |
+
+Decision: stay on `mcp==1.29.0`. Upgrading to 1.30.0 (the latest 1.x) is
+blocked in the shared lockfile because the dev dependency `semgrep` (latest
+1.189.0) pins `mcp==1.29.0`; resolving 1.30.0 downgrades semgrep to 1.79.0.
+Revisit when semgrep relaxes the pin. Enabling stateful mode, SSE, or OAuth
+would reopen these advisories and requires the upgrade first.
+
 ## 9. Residual risks and unverified items
 
 Confirmed facts are in §4. The following are not yet observed:
 
-- Auth context visibility inside stateless tool calls (`get_access_token()`)
-  — verified in Task 1; fallback if absent: the Starlette request carried
-  by the low-level request context
-  (`remote_mcp._mcp_server.request_context.request.user.access_token`).
+- OBSERVED (Task 1, SDK 1.29.0): inside a replaced low-level `CallToolRequest`
+  handler in stateless mode, both `get_access_token()` and
+  `remote_mcp._mcp_server.request_context.request.user.access_token` return
+  the verified token; the composed process lifespan starts once and stops
+  once across multiple clients; no server instances are retained.
 - OpenCode `auto` probe handling against SDK 1.29 — mitigated by requiring
   `legacy`; may be recorded in Task 9.
 - OpenCode 2.4.2 and Claude Code live behavior — Task 9, Owner-gated.

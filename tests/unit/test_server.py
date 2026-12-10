@@ -477,3 +477,25 @@ def test_stdio_lifespan_unchanged() -> None:
     from context_store.server import _server_lifespan, mcp
 
     assert mcp.settings.lifespan is _server_lifespan
+
+
+def test_stdio_surface_unchanged() -> None:
+    import inspect
+
+    from context_store import __main__ as stdio_main
+    from context_store.server import mcp
+
+    tools = {t.name for t in mcp._tool_manager.list_tools()}
+    assert tools == {
+        "session_flush",
+        "memory_save",
+        "memory_save_url",
+        "memory_search",
+        "memory_search_graph",
+        "memory_delete",
+        "memory_prune",
+        "memory_stats",
+    }
+    resources = {str(r.uri) for r in mcp._resource_manager.list_resources()}
+    assert resources == {"memory://stats", "memory://projects"}
+    assert "mcp.run()" in inspect.getsource(stdio_main.main)

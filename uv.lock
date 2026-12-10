@@ -419,7 +419,7 @@ wheels = [
 
 [[package]]
 name = "context-store-mcp"
-version = "3.2.0"
+version = "3.2.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
@@ -469,6 +469,10 @@ embedding-local = [
 embedding-openai = [
     { name = "openai" },
 ]
+remote = [
+    { name = "numpy" },
+    { name = "sentence-transformers" },
+]
 storage-postgres = [
     { name = "asyncpg" },
     { name = "neo4j" },
@@ -496,6 +500,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.21.0" },
     { name = "asyncpg", specifier = ">=0.31.0" },
     { name = "asyncpg", marker = "extra == 'storage-postgres'", specifier = ">=0.29.0" },
+    { name = "context-store-mcp", extras = ["embedding-local"], marker = "extra == 'remote'" },
     { name = "context-store-mcp", extras = ["storage-postgres", "storage-supabase", "embedding-local", "embedding-openai", "embedding-litellm", "dashboard"], marker = "extra == 'all'" },
     { name = "fastapi", marker = "extra == 'dashboard'", specifier = ">=0.115.0" },
     { name = "filelock", specifier = ">=3.13.0" },
@@ -522,7 +527,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'dashboard'", specifier = ">=0.30.0" },
     { name = "websockets", marker = "extra == 'dashboard'", specifier = ">=12.0" },
 ]
-provides-extras = ["storage-postgres", "storage-supabase", "embedding-local", "dashboard", "embedding-openai", "embedding-litellm", "all", "shared-only"]
+provides-extras = ["storage-postgres", "storage-supabase", "embedding-local", "dashboard", "embedding-openai", "embedding-litellm", "all", "shared-only", "remote"]
 
 [package.metadata.requires-dev]
 dev = [

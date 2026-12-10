@@ -169,8 +169,18 @@ warning log.
 
 ## 14. Remote MCP (`context-store-remote` only)
 
-These variables are read only by the opt-in remote entry point. The stdio
-server (`context-store`) ignores them. See [remote-mcp.md](remote-mcp.md).
+These variables are used only by the opt-in remote entry point. The stdio
+server (`context-store`) does not act on them. See
+[remote-mcp.md](remote-mcp.md).
+
+> [!IMPORTANT]
+> The type and range constraints in this table are part of the shared
+> `Settings` model, so they are validated by every entry point, including
+> the stdio server. An out-of-range value such as `REMOTE_PORT=0` (the range
+> is `1`–`65535`) or a non-positive `REMOTE_REQUEST_TIMEOUT_SECONDS` in the
+> environment or `.env` also makes `context-store` fail at startup. Leave
+> these variables unset unless you run `context-store-remote`. Cross-field
+> checks (for example the shutdown grace minimum) run only in remote mode.
 
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |

@@ -31,7 +31,7 @@ The stages are independent. Passing one never implies the next.
 | Authorization | Static scoped Bearer credentials. Each credential has a principal, one project, allowed tools, expiry and a revocation flag. The project is decided by the server. |
 | Secrets | Only SHA-256 hashes are stored, in `registry.json` inside a read-only directory mount at `/run/chronos/credentials`. Raw tokens live only with clients. |
 | State | `/data/memories.db` (SQLite WAL). Online backup command; restore by file placement (§9). Forward-only migrations. |
-| Availability | `/readyz` is 200 only when the runtime is ready, the registry is `VALID` and storage answers. Graceful shutdown budget `REMOTE_SHUTDOWN_GRACE_SECONDS` (50). Container `stop_grace_period` 60s. |
+| Availability | `/readyz` is 200 only when the runtime is ready, the registry is `VALID` and storage answers an uncached query. Graceful shutdown budget `REMOTE_SHUTDOWN_GRACE_SECONDS` (50). Container `stop_grace_period` 60s. |
 | Observability | Logs on stderr. Non-remote logs are dropped below WARNING and reduced to `<logger> <LEVEL> <exception class>` at WARNING or above. Audit log `context_store.remote.audit` holds one JSON line per tool call. |
 | Economics | CPU-only inference with a local 768-dimension model (`cl-nagoya/ruri-v3-310m`). No external API calls or billing. The image is large because the lockfile resolves CUDA-enabled torch wheels (§11). |
 
@@ -83,7 +83,7 @@ Startup refuses to run (exit code 2, message names only the failed check) when:
 | Malformed requests | HTTP 400 with JSON-RPC `-32700`/`-32600` and the fixed message `Invalid request`. Input is never echoed. |
 | Tools | `memory_save(content, source?, project?, tags?, importance?)` and `memory_search(query, project?, top_k?, max_tokens?)`. Unknown arguments are rejected. `source` is `conversation` or `manual`. |
 | Project | Optional. When given, it must equal the credential's project after trimming; otherwise `project_not_authorized`. |
-| Success payload | The same JSON as the stdio tools. `memory_search` returns an empty `results` list when nothing matches; storage, embedding or graph traversal failures return `internal_error` instead. |
+| Success payload | The same JSON as the stdio tools. `memory_search` returns an empty `results` list when nothing matches; storage, embedding or graph connection failures return `internal_error` instead. When the SQLite graph traversal exceeds `GRAPH_TRAVERSAL_TIMEOUT_SECONDS`, the search still succeeds with the graph results found so far (possibly none). The response does not say that the traversal was cut short. |
 
 Tool error codes (returned as `isError: true` with the code as the only text):
 
@@ -123,15 +123,24 @@ to legacy.
 
 Check the effective configuration with `opencode debug config`.
 
-Claude Code:
+Claude Code (not verified in the pilot, see §12). Quote the header with
+single quotes so that the shell passes `${CHRONOS_REMOTE_TOKEN}` through
+unexpanded. Claude Code documents expanding `${VAR}` in `headers` of a
+project-scoped `.mcp.json`, which is what `--scope project` writes:
 
 ```bash
-claude mcp add --transport http chronos-remote http://127.0.0.1:8765/mcp \
-  --header "Authorization: Bearer $CHRONOS_REMOTE_TOKEN"
+claude mcp add --transport http --scope project chronos-remote \
+  http://127.0.0.1:8765/mcp \
+  --header 'Authorization: Bearer ${CHRONOS_REMOTE_TOKEN}'
 ```
 
-Keep the token in the environment or a credential store, never in a committed
-file.
+With double quotes, the shell expands the variable and the raw token is
+stored in the Claude Code configuration file. Claude Code does not expand
+its own credential variables (for example `ANTHROPIC_API_KEY`) toward a
+remote server, so use a dedicated name such as `CHRONOS_REMOTE_TOKEN`.
+
+Keep the token in the environment or a credential store, never in a
+configuration file.
 
 ## 6. Timeouts, cancellation and shutdown
 
@@ -190,6 +199,7 @@ file.
 | Saturation | Tool calls return `busy` |
 | Slow call | Tool call returns `timeout`; the work continues |
 | Startup check failure | Exit code 2 with the failed check named |
+| Startup failure after the checks (for example in the process lifespan) | Exit code 2 with `server failed to start` |
 | Model or dimension mismatch at startup | Startup fails and the process exits |
 
 ## 9. Backup, restore and rollback
@@ -201,7 +211,16 @@ file.
 - Restore:
   1. Stop the service.
   2. Place the backup as `/data/memories.db` in an isolated volume.
-  3. Start the service and verify a synthetic memory via `memory_search`.
+  3. Make the database file and the volume root owned by the runtime UID/GID
+     `10001:10001`, with the volume root writable by that user (SQLite creates
+     `-wal` and `-shm` files next to the database). A backup copied on the
+     host keeps the host user as owner and mode `0600`, so the service cannot
+     open it otherwise. For example, on the host:
+     `chown 10001:10001 <volume>/memories.db <volume>` and
+     `chmod 0600 <volume>/memories.db`. A new named volume mounted at `/data`
+     inherits the image's `10001:10001` ownership, but a host bind mount does
+     not.
+  4. Start the service and verify a synthetic memory via `memory_search`.
 - Rollback: migrations are forward-only. Roll back the image only when the
   stored schema version is the same in both artifacts. Otherwise restore the
   pre-upgrade backup together with the previous artifact.

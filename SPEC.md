@@ -240,405 +240,513 @@ utterances); apply a penalty to the default `importance_score` (for example a
 
 ## 4. Ingestion Pipeline
 
-### 4.1 処理フロー
+<a id="41-処理フロー"></a>
+
+### 4.1 Processing flow
 
 ```text
-入力 → Source Adapter → Chunker → Classifier → Embedding → Deduplicator → Graph Linker → 永続化
+Input → Source Adapter → Chunker → Classifier → Embedding → Deduplicator → Graph Linker → Persistence
 ```
 
-**session_flush (バッチ保存):**
-会話ログ全体をバックグラウンドで処理する機能。`Orchestrator` が `BatchProcessor` を介して `IngestionPipeline` へジョブを投入し、`TaskRegistry` でバックグラウンドタスクのライフサイクルを管理する。
-- **Fire-and-forget**: ジョブを受理した時点で `{"status": "accepted", "estimated_chunks": n}` を即時返却する。`estimated_chunks` は `Chunker` による事前の概算であり、実際の永続化結果を保証するものではない。
-- **並行制限**: 同時実行ジョブ数は `batch_max_concurrent_jobs` 設定により制限される。上限到達時は受理されずエラーを返す。
-- **Shutdown Semantics**: システム終了時、`TaskRegistry` は未完了のバックグラウンドジョブの完了を待機せず、強制的にキャンセル（`cancel_all`）する。そのため、シャットダウン直前に投入されたジョブは永続化されない可能性がある。
+**session_flush (batch save):**
+Processes a complete conversation log in the background. The `Orchestrator`
+submits jobs to the `IngestionPipeline` through `BatchProcessor`; `TaskRegistry`
+manages background-task lifecycles.
 
-**トランザクション境界の設計原則:**
-`EmbeddingProvider` によるベクトル化処理（外部API呼び出しや重いローカル推論）は、**必ず Storage Layer の書き込みトランザクション（`save_memory` 等）を開始する前**に完了させてください。
-SQLite の `busy_timeout=5000` は強力ですが、トランザクション内でネットワークI/Oを待機すると、他のエージェント（プロセス）からの書き込みを長時間ブロックし、`SQLITE_BUSY` エラーを引き起こす原因となります。
-この制約は実装コードおよびテスト内で明示的に保証する必要があります（例: モックを用いて、`EmbeddingProvider.embed_batch` の完了前に `StorageAdapter.save_memory` などのトランザクションメソッドが呼び出されるとテストが失敗するような呼び出し順序検証を実装すること）。
+- **Fire-and-forget:** Immediately return `{"status": "accepted", "estimated_chunks": n}`
+  when a job is accepted. `estimated_chunks` is a preliminary estimate from
+  the Chunker, not a guarantee of persistence.
+- **Concurrency limit:** `batch_max_concurrent_jobs` limits simultaneous jobs.
+  Reject new jobs with an error when the limit is reached.
+- **Shutdown semantics:** At shutdown, `TaskRegistry` forcibly cancels unfinished
+  background jobs (`cancel_all`) without waiting for completion. Jobs submitted
+  immediately before shutdown may therefore not persist.
+
+**Transaction-boundary design principle:**
+EmbeddingProvider vectorization (external API calls or expensive local
+inference) MUST finish before beginning a storage write transaction such as
+`save_memory`. Although SQLite's `busy_timeout=5000` provides contention
+handling, waiting for network I/O inside a transaction blocks other agents'
+(processes') writes for extended periods and can cause `SQLITE_BUSY`.
+Explicitly enforce this in implementation and tests, for example by mocking
+the calls and failing a test if a transactional operation such as
+`StorageAdapter.save_memory` runs before `EmbeddingProvider.embed_batch`
+finishes.
 
 ### 4.1.1 Hybrid Ingestion Mode
 
-記憶の保存運用として、エージェントの自主性に任せる「Selective モード」と、ターンごとに全ログを自動保存する「All モード」を切り替える機能を備える。
-- **Selective モード**（デフォルト）: 従来通り、エージェントが自律的に `memory_save` ツールを呼び出す。
-- **All モード**: クライアント側のフック（`scripts/agent_turn_hook.py` や OpenCode の `chronos-turn-end` プラグイン）からバックグラウンドで `tools/call memory_save` を直接叩き、ターン終了時にログを保存する。ツール実行前の安全評価は ChronosGate 側の責務として分離する。
+Memory saving supports switching between agent-directed selective mode and
+automatic full-log saving at each turn in all mode.
 
-**アーキテクチャ上の主要な設計:**
-1. **設定のSSOT (Single Source of Truth) 化と伝播**: `CHRONOS_INGESTION_MODE` の型・デフォルト値・変数名は、クロスパッケージ参照を防ぐため独立した `src/chronos_shared/ingestion_mode.py` に集約する。ChronosGate を併用する場合は、Gateway 側からサブプロセスである context_store にこの環境変数を確実に継承させる。
-2. **フックの切り詰めとフェイルソフト設計**: `agent_turn_hook.py` は送信前にログを **末尾保持 (最新情報優先)** で切り詰める（UTF-8 境界での不完全なシーケンスは破棄）。SSE ハンドシェイクと POST リクエスト全体に対して2段階の厳密なタイムアウトを適用し、いかなる通信障害時もエラーを握りつぶして `exit 0` で終了することで、メインプロセス（エージェント）をクラッシュさせない。
-3. **ノイズ抑制 (Classifier 連携)**: `All` モードにおける低品質コンテンツの流入に対しては、既存の `Classifier` によるフォールバックペナルティ（`FALLBACK_PENALTY=0.5`）が適用され、検索結果のノイズ化を防ぐ。
+- **Selective mode (default):** The agent invokes `memory_save` autonomously
+  under its configured memory policy.
+- **All mode:** Client hooks (such as `scripts/agent_turn_hook.py` or OpenCode's
+  `chronos-turn-end` plugin) call `tools/call memory_save` in the background
+  to save logs at turn end. Pre-execution safety evaluation is a separate
+  ChronosGate responsibility.
 
-**アーキテクチャ図 (トポロジ):**
+This is the existing local/compatible-gateway ingestion contract, not the
+managed remote pilot's tool surface.
+
+**Key architectural decisions:**
+
+1. **Configuration SSOT and propagation:** Centralize the type, default and
+   environment-variable name of `CHRONOS_INGESTION_MODE` in the independent
+   `src/chronos_shared/ingestion_mode.py` to avoid cross-package references.
+   When used with ChronosGate, the gateway must propagate this environment
+   variable to the context_store subprocess.
+2. **Hook truncation and fail-soft behavior:** Before sending, `agent_turn_hook.py`
+   retains the end of the log (most recent information first), discarding
+   incomplete UTF-8 sequences at the boundary. Apply strict two-stage deadlines
+   for the SSE handshake and entire POST request. On communication failures,
+   handle errors and exit 0 so the main agent process does not crash.
+3. **Noise suppression (Classifier):** Apply the existing Classifier fallback
+   penalty (`FALLBACK_PENALTY=0.5`) to low-quality input in all mode to prevent
+   noisy search results.
+
+**Topology:**
 
 ```text
-┌──────────────────────────────────────────────────────────────────┐
-│  AI Agent (Claude Code / Codex / Cursor / Antigravity / OpenCode) │
-│   ┌─────────────────────────────────────────────────────┐         │
-│   │ ターン実行 → 終了時に Stop / session.idle 等が発火     │         │
-│   └────────────────────┬────────────────────────────────┘         │
-│                        │ stdin: 会話ログ or hook payload (JSON)    │
-└────────────────────────┼─────────────────────────────────────────┘
-                         ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  scripts/agent_turn_hook.py (フェイルソフトの薄い HTTP クライアント)│
-│   1. extract_payload: --client 値に応じて payload から会話ログ抽出  │
-│   2. truncate_log: 末尾保持で 8MB に切り詰め (UTF-8 境界対応)       │
-│   3. POST /messages → tools/call memory_save (timeout=2.0s)      │
-│   4. いかなるエラーも握りつぶし exit 0                              │
-└────────────────────────┬─────────────────────────────────────────┘
-                         │ HTTP (Bearer + x-mcp-intent: memory.ingest)
-                         ▼
-┌──────────────────────────────────────────────────────────────────┐
-│  context_store (FastMCP サーバー)                                 │
-│   - memory_save ツールが BatchProcessor で非同期処理              │
-│   - Chunker → Classifier → Embedding → Deduplicator → Storage    │
-│   - Fire-and-forget: 即座に {"status":"accepted"} を返す           │
-└──────────────────────────────────────────────────────────────────┘
+AI Agent (Claude Code / Codex / Cursor / Antigravity / OpenCode)
+  Turn execution -> Stop / session.idle etc. at turn end
+      |
+      | stdin: conversation log or hook payload (JSON)
+      v
+scripts/agent_turn_hook.py (thin, fail-soft HTTP client)
+  1. extract_payload: extract log according to --client
+  2. truncate_log: retain last 8MB, respecting UTF-8 boundaries
+  3. POST /messages -> tools/call memory_save (timeout=2.0s)
+  4. Handle errors and exit 0
+      |
+      | HTTP (Bearer + x-mcp-intent: memory.ingest)
+      v
+context_store (FastMCP server)
+  - memory_save tool: asynchronous processing via BatchProcessor
+  - Chunker -> Classifier -> Embedding -> Deduplicator -> Storage
+  - Fire-and-forget: immediately return {"status":"accepted"}
 ```
 
-**フェイルソフト多層化設計:**
+The diagram records the existing all-mode design, not a durable-ingestion
+acknowledgement guarantee.
 
-| 層 | 失敗対応 |
-|---|---|
-| クライアント hook | プロセス spawn 失敗は無視 (各クライアントの責務) |
-| `agent_turn_hook.py` | 全例外 catch + `exit 0` でメインプロセスクラッシュ防止 |
-| context_store ingestion | 分類失敗は EPISODIC + `FALLBACK_PENALTY=0.5` で救済 |
-| シャットダウン | 進行中ジョブは `cancel_all` で強制終了 (ロス受容) |
+**Layered fail-soft design:**
 
-**制限と注意:**
+| Layer | Failure handling |
+| --- | --- |
+| Client hook | Ignore process-spawn failure (client responsibility) |
+| `agent_turn_hook.py` | Catch all exceptions and exit 0 to protect main process |
+| context_store ingestion | Classification fallback: EPISODIC + `FALLBACK_PENALTY=0.5` |
+| Shutdown | Force-cancel running jobs with `cancel_all` (loss accepted) |
 
-1. `MCP_GATEWAY_API_KEY` 未設定時はフックが no-op (stderr に ERROR ログのみ)。
-2. シャットダウン中の取り込みは保証されない — 進行中ジョブは未保存のまま消える。
-3. DB 容量が `selective` より明確に増加する。`purge_retention_days` で運用カバー。
-4. Codex は新しい hook を初回 `/hooks` レビュー後にしか実行しない。
+**Limitations:**
+
+1. Without `MCP_GATEWAY_API_KEY`, the hook is a no-op (ERROR log on stderr only).
+2. Ingestion during shutdown is not guaranteed; in-flight jobs may disappear
+   without being saved.
+3. Database size increases substantially compared with selective mode; manage
+   it using `purge_retention_days`.
+4. Codex runs new hooks only after its initial `/hooks` review.
 
 ### 4.2 Source Adapter
 
-入力ソースごとにアダプターを実装する:
+Implement an adapter for each input source:
 
 ```python
 class SourceAdapter(Protocol):
     def extract(self, input_data: Any) -> list[RawContent]: ...
 ```
 
-| アダプター | 入力 | 処理 |
-|---|---|---|
-| `ConversationAdapter` | 会話トランスクリプト（テキスト） | エージェント名・セッションID・プロジェクトパスをメタデータに付与 |
-| `ManualAdapter` | 手動入力テキスト | タグ・重要度ヒントをメタデータに付与 |
-| `URLAdapter` | URL 文字列 | HTML 取得 → Markdown 変換 → タイトル・URL・取得日時をメタデータに付与 |
+| Adapter | Input | Processing |
+| --- | --- | --- |
+| `ConversationAdapter` | Conversation transcript (text) | Add agent name, session ID and project path to metadata |
+| `ManualAdapter` | Manually entered text | Add tags and importance hint |
+| `URLAdapter` | URL string | Fetch HTML, convert to Markdown, add title, URL and retrieval timestamp |
 
 ### 4.3 Chunker
 
-メモリフットプリントを最小化し、不要なガベージコレクションを防ぐため、Chunker は抽出結果全体を巨大なリストとして返すのではなく、Python のジェネレータ（`yield`）を利用した遅延評価（Streaming / Pipeline Processing）として実装する。
+To minimize memory footprint and avoid unnecessary garbage collection, use
+lazy streaming/pipeline processing with Python generators (`yield`) rather
+than returning all extracted results in a huge list.
 
-**スマートチャンキング（コードブロック保護）:**
-Markdown 文書を分割する際、分割境界がコードブロック（```` ``` ````）の内部に該当する場合は、コードブロックの終了まで分割を遅延させる、または意味的ブロックを維持するスマートチャンキングロジックを実装し、コードの分断による検索精度低下を防止すること。
+**Smart chunking (protect code blocks):**
+When splitting Markdown, if a boundary falls inside a fenced code block,
+delay splitting until its end or otherwise preserve the semantic block.
+Avoid fragmenting code and degrading retrieval accuracy.
 
-| ソース種別 | 分割方式 | チャンクサイズ |
-|---|---|---|
-| 会話ログ | Q&A ペア分割（ユーザー発言 + エージェント応答） | 1〜3ターン |
-| 手動入力 | そのまま or セクション分割 | 〜1000 トークン |
-| URL 文書 | Markdown 見出し（H1/H2）ベース + オーバーラップ | 500〜1000 トークン |
+| Source | Splitting method | Chunk size |
+| --- | --- | --- |
+| Conversation | Q&A pairs (user message + agent response) | 1–3 turns |
+| Manual input | Unchanged or section split | Up to 1000 tokens |
+| URL documents | Markdown H1/H2 headings with overlap | 500–1000 tokens |
 
 ### 4.4 Deduplicator
 
-| 条件 | アクション |
-|---|---|
-| 同一プロジェクト & コサイン類似度 ≥ 0.90 | **Append-only 置換**: 既存記憶を Archived 状態に遷移（論理削除）し、新ノードを INSERT。新ノードから旧ノードへ `SUPERSEDES` エッジを張る |
-| 同一プロジェクト & 0.85 ≤ 類似度 < 0.90 | 統合候補としてマーク（バックグラウンドで処理） |
-| その他 | 新規挿入 |
+| Condition | Action |
+| --- | --- |
+| Same project and cosine similarity ≥ 0.90 | **Append-only replacement:** transition old memory to Archived (logical deletion), INSERT new node, and link new to old with `SUPERSEDES` |
+| Same project and 0.85 ≤ similarity < 0.90 | Mark consolidation candidate (background processing) |
+| Otherwise | Insert new memory |
 
-比較対象: 新チャンクのベクトルで既存メモリの Top 5 を検索。
+Search the top 5 existing memories using the new chunk's vector.
 
-> **設計根拠**: 物理的な UPDATE（上書き）ではなく追記型にすることで、
-> (1) 旧情報の変更履歴をグラフ構造で追跡可能、
-> (2) `SUPERSEDES` エッジが新旧ノード間に正しく作成される、
-> (3) Archived 化された旧ノードは Lifecycle Manager の Purger フローで自然にクリーンアップされる。
-> 
-> **【アーキテクチャ上のトレードオフ（結果整合性）】**
-> マルチプロセス環境において、同時に類似内容が書き込まれた場合、Ingestion Pipeline の排他制御はベストエフォートにとどまるため、類似度 ≥ 0.90 の重複がシステムに登録される可能性があります。すり抜けた重複についてはバックグラウンドの Consolidator によって事後修復される結果整合性のアプローチを採用します。詳細は Lifecycle Manager の Consolidator セクションを参照してください。
+> **Rationale:** Appending rather than physically overwriting (UPDATE) preserves
+> change history in the graph, creates the correct old/new `SUPERSEDES` edge,
+> and allows archived nodes to be removed naturally by Lifecycle Manager's Purger.
+>
+> **Architectural trade-off (eventual consistency):** In a multiprocess
+> environment, concurrent writes of similar content may bypass best-effort
+> ingestion locking and create duplicates at similarity ≥ 0.90. The background
+> Consolidator repairs escaped duplicates after the fact; see its lifecycle
+> requirements. This is an eventual-consistency design.
 
 ### 4.5 Graph Linker
 
-新規記憶のNeo4j登録時に自動的にリレーションシップを推定する:
+Infer relationships automatically when registering new memories in Neo4j.
 
-| エッジ | 推定条件 | 初期実装 |
-|---|---|---|
-| `SEMANTICALLY_RELATED` | ベクトル類似度 ≥ 0.70 | ✅ |
-| `TEMPORAL_NEXT/PREV` | 同一セッション/プロジェクトの時系列順 | ✅ |
-| `SUPERSEDES` | Deduplicator が Append-only 置換を実行（新→旧） | ✅ |
-| `REFERENCES` | チャンク中の URL・ファイルパスの抽出 | ✅ |
-| `CHUNK_NEXT/PREV` | 同一ドキュメント（URLや長文入力）から分割された連続するチャンク群の順序リンク | ✅ |
-| `CAUSED_BY/RESULTED_IN` | 因果関係推定 | ❌（RL 拡張ポイント） |
+| Edge | Inference condition | Initial implementation |
+| --- | --- | --- |
+| `SEMANTICALLY_RELATED` | Vector similarity ≥ 0.70 | Yes |
+| `TEMPORAL_NEXT/PREV` | Chronological order within same session/project | Yes |
+| `SUPERSEDES` | Append-only replacement by Deduplicator (new → old) | Yes |
+| `REFERENCES` | URLs and file paths extracted from chunk | Yes |
+| `CHUNK_NEXT/PREV` | Order of consecutive chunks from the same document (URL or long text) | Yes |
+| `CAUSED_BY/RESULTED_IN` | Causal inference | No (RL extension point) |
 
-**検索範囲とエッジ作成の上限およびバルク処理:**
+**Search range, edge limits and bulk processing:**
+Bound the search range and number of edges to preserve performance. Register
+multiple inferred edges in a single bulk operation via
+`GraphAdapter.create_edges_batch` to prevent N+1 queries.
 
-パフォーマンスを維持するため、エッジ推定時の検索範囲と作成数に上限を設ける。
-また、推定された複数のエッジは N+1 問題を防ぐため、`GraphAdapter.create_edges_batch` を用いて1回のバルク操作で一括登録する設計とする:
-
-- 比較対象: 新チャンクのベクトルで既存メモリの **Top 10** を検索
-- `SEMANTICALLY_RELATED` エッジは上位 **5 件**まで作成
-- HNSW インデックスにより検索は O(log N) で実行される
+- Search the top 10 existing memories using the new chunk's vector.
+- Create at most 5 top-ranked `SEMANTICALLY_RELATED` edges.
+- HNSW indexing targets O(log N) search.
 
 ---
 
 ## 5. Retrieval Pipeline
 
-### 5.1 処理フロー
+<a id="51-処理フロー"></a>
+
+### 5.1 Processing flow
 
 ```text
-クエリ → Query Analyzer → [Vector / Keyword / Graph] → Result Fusion → Post Processor → 結果返却
+Query → Query Analyzer → [Vector / Keyword / Graph] → Result Fusion → Post Processor → Results
 ```
 
 ### 5.2 Query Analyzer
 
-クエリの意図をルールベースで分析し、検索エンジンごとの重みを決定する。
+Analyze query intent with rules and determine search-engine weights.
 
 ```python
 class SearchStrategy:
     vector_weight: float      # 0.0 - 1.0
     keyword_weight: float     # 0.0 - 1.0
     graph_weight: float       # 0.0 - 1.0
-    graph_depth: int          # グラフトラバーサルの深さ
+    graph_depth: int          # Graph traversal depth
     time_decay_enabled: bool
 ```
 
-戦略の決定パターン:
+Strategy selection patterns:
 
-| クエリの特徴 | vector | keyword | graph | 備考 |
-|---|---|---|---|---|
-| 概念的・意味的クエリ | 0.5 | 0.2 | 0.3 | デフォルト |
-| 固有名詞・コード片・エラーメッセージ | 0.2 | 0.6 | 0.2 | 完全一致重視 |
-| 「なぜ」「原因」「経緯」 | 0.2 | 0.1 | 0.7 | 因果推論重視 |
-| 時間表現（「先週」「以前」） | 0.4 | 0.2 | 0.4 | 時間フィルタ併用 |
+| Query characteristics | vector | keyword | graph | Notes |
+| --- | --- | --- | --- | --- |
+| Conceptual/semantic | 0.5 | 0.2 | 0.3 | Default |
+| Proper nouns, code snippets, error messages | 0.2 | 0.6 | 0.2 | Emphasize exact match |
+| Why, cause, background | 0.2 | 0.1 | 0.7 | Emphasize causal reasoning |
+| Time expressions (last week, previously) | 0.4 | 0.2 | 0.4 | Combine with temporal filtering |
 
-### 5.3 検索エンジン
+<a id="53-検索エンジン"></a>
 
-#### Vector Search（pgvector）
+### 5.3 Search engines
 
-- コサイン類似度による HNSW 近似最近傍探索
-- 閾値: `similarity ≥ 0.70`
-- Active 状態の記憶のみ対象（`archived_at IS NULL`）
+#### Vector Search (pgvector)
 
-#### Keyword Search（PostgreSQL FTS）
+- HNSW approximate nearest-neighbor search using cosine similarity.
+- Threshold: `similarity ≥ 0.70`.
+- Only active memories (`archived_at IS NULL`).
 
-- pg_bigm または pgroonga による日本語全文検索
-- 固有名詞・コード片・エラーメッセージに有効
+#### Keyword Search (PostgreSQL FTS)
 
-#### Graph Traversal（Neo4j）
+- Japanese full-text search with pg_bigm or pgroonga.
+- Effective for proper nouns, code snippets and error messages.
 
-- 起点ノード: Vector Search の上位結果から選定
-- エッジタイプフィルタ: Query Analyzer が決定した戦略に基づく
-- トラバーサル深さ: `SearchStrategy.graph_depth`（デフォルト 2）
+#### Graph Traversal (Neo4j)
+
+- Seed nodes: selected from top vector-search results.
+- Edge-type filter: according to the strategy determined by Query Analyzer.
+- Depth: `SearchStrategy.graph_depth` (default 2).
+
+These describe the retrieval design; the exposed dedicated traversal API
+limitations are documented in §7.
 
 ### 5.4 Result Fusion
 
-**RRF（Reciprocal Rank Fusion）** をベースとした複合スコアリング:
+Composite scoring based on **Reciprocal Rank Fusion (RRF)**:
 
 ```text
 rrf_score_raw = Σ (weight × 1/(K + rank + 1))    # K = 60
-rrf_score = normalize_rrf(rrf_score_raw, weights_sum)  # 理論上の最大期待値に基づく正規化
-time_decay = 0.5 ^ (days_since_access / 30)        # 半減期 30 日
+rrf_score = normalize_rrf(rrf_score_raw, weights_sum)  # Normalize against theoretical maximum
+time_decay = 0.5 ^ (days_since_access / 30)        # Half-life 30 days
 final_score = 0.5 × rrf_score + 0.3 × time_decay + 0.2 × importance_score
 ```
 
-**RRF スコアの正規化（必須）:**
+**RRF normalization (mandatory):**
 
-RRF の生スコアは非常に小さな値（K=60, rank=1 の最大値でも約 0.016）となり、
-time_decay（≈0.0〜1.0）や importance_score（0.0〜1.0）とスケールが大きく異なる。
-Min-Max正規化を適用すると、結果が1件のみの場合や関連度が低い場合でも一律でスコアが1.0にインフレしてしまう問題があるため、
-理論上の最大期待値（rank=1の時の値）を分母とした、静的なスケール引き伸ばしを適用する:
+Raw RRF scores are very small (about 0.016 even at K=60, rank=1), unlike
+time_decay (approximately 0.0–1.0) or importance_score (0.0–1.0).
+Min-max normalization can inflate a single result or weakly relevant result
+to 1.0. Instead use static scaling against the theoretical maximum expected
+score (rank=1):
 
 ```python
 def normalize_rrf(scores: list[float], weights_sum: float = 1.0, k: int = 60) -> list[float]:
     if not scores:
         return []
-    # RRFの理論上の最大期待値 (全指標においてrank=1が並んだ場合)。
-    # 公式: 1 / (K + rank + 1) -> 1 / (60 + 1 + 1) = 1 / 62
-    # 最大期待値 = sum(weights) * (1.0 / (K + 2))
+    # Theoretical maximum RRF score (rank=1 for every metric).
+    # Formula: 1 / (K + rank + 1) -> 1 / (60 + 1 + 1) = 1 / 62
+    # Maximum expected score = sum(weights) * (1.0 / (K + 2))
     max_possible_score = weights_sum * (1.0 / (k + 2))
-    
-    # スコアを最大期待値で割りスケールを合わせる（1.0を超える場合は1.0にクリップ）
+    # Divide by the maximum expected score; clip above 1.0.
     return [min(1.0, s / max_possible_score) for s in scores]
 ```
 
-| パラメータ | デフォルト値 | 説明 |
-|---|---|---|
-| `K` | 60 | RRF 定数 |
-| 半減期 | 30 日 | 時間減衰の半減期 |
-| RRF 重み | 0.5 | 最終スコアにおける正規化済み検索スコアの重み |
-| 直近性重み | 0.3 | 時間減衰の重み |
-| 重要度重み | 0.2 | importance_score の重み |
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `K` | 60 | RRF constant |
+| Half-life | 30 days | Temporal decay half-life |
+| RRF weight | 0.5 | Normalized retrieval score weight in final score |
+| Recency weight | 0.3 | Temporal decay weight |
+| Importance weight | 0.2 | importance_score weight |
 
 ### 5.5 Post Processor
 
-- プロジェクトタグによるフィルタリング（オプション）
-- 最大トークン制限によるコンテキスト消費の抑制
-  - **完全オフライン対応**: トークン計算に利用する `tiktoken` はデフォルトでエンコーディング辞書をネットワークからフェッチするため、エアギャップ（完全オフライン）環境でのクラッシュリスクがあります。このため、以下の優先順位に基づくフォールバックチェーンと例外ハンドリングを必須要件とします。
-    1. **`tiktoken.encoding_for_model(model)`**: 初期化時およびエンコード実行時に、ネットワーク関連エラー（`TimeoutError`, `ConnectionError`, `OSError`, `urllib.error.URLError` 等）を明示的にキャッチした場合は、即座にステップ 3 へジャンプします。
-    2. **`TokenCounter` Protocol**: プロバイダー固有のフォールバック手段がある場合に試行します。
-    3. **前述の言語別最適化（§5.5.1 の ASCII 比率ベースの動的マージン）を用いた文字数近似**: 最終手段として安全側過大推定による近似式（例: `token_count_approx = ceil(len(text) / 3.0 * safety_margin)`、日本語等の場合は `safety_margin = 1.2` または `3.0` 等）へフォールバックします。
-    すべてのフォールバック発動時は、どの関数（`encoding_for_model` や `TokenCounter`）で失敗したかを含む明確なログを `INFO`/`WARNING` レベルで出力し、運用者が発生頻度を監視できるようにしてください。
-- `last_accessed_at` と `access_count` の更新
+- Optional filtering by project tag.
+- Limit context consumption with maximum token count.
+  - **Fully offline support:** `tiktoken` normally fetches encoding dictionaries
+    over the network, risking failure in air-gapped environments. Require the
+    following prioritized fallback chain and exception handling:
+    1. **`tiktoken.encoding_for_model(model)`:** If network-related exceptions
+       (`TimeoutError`, `ConnectionError`, `OSError`, `urllib.error.URLError`,
+       etc.) occur at initialization or encoding, catch explicitly and jump
+       directly to step 3.
+    2. **`TokenCounter` Protocol:** Try a provider-specific fallback if available.
+    3. **Character approximation with language-aware optimization** (dynamic
+       margin based on ASCII ratio, referred to as §5.5.1 in the original
+       design): as a last resort, conservatively overestimate using, for
+       example, `token_count_approx = ceil(len(text) / 3.0 * safety_margin)`.
+       For Japanese and similar languages, example safety margins are 1.2 or 3.0.
+    Log every fallback at INFO/WARNING, identifying the failed function
+    (e.g. encoding_for_model or TokenCounter) so operators can monitor frequency.
+    The remote-specific log sanitization contract takes precedence for remote output.
+- Update `last_accessed_at` and `access_count`.
 
 ---
 
 ## 6. Lifecycle Manager
 
-### 6.1 記憶の状態遷移
+<a id="61-記憶の状態遷移"></a>
+
+### 6.1 Memory state transitions
 
 ```text
-新規挿入 ──▶ Active ◀── アクセスで活性化
-                │
-     複合スコア ≤ 閾値 & 一定期間未アクセス
-                │
-                ▼
-            Archived     (検索対象外、データ保持)
-                │
-         アーカイブ後 N 日経過
-                │
-                ▼
-             Purged      (物理削除)
+New insertion ──▶ Active ◀── Reactivation by access
+                    │
+   Composite score ≤ threshold and inactive for a period
+                    │
+                    ▼
+                Archived (excluded from search; data retained)
+                    │
+             N days after archive
+                    │
+                    ▼
+                 Purged (physical deletion)
 ```
 
-### 6.2 イベント駆動型クリーンアップ
+<a id="62-イベント駆動型クリーンアップ"></a>
 
-MCP サーバーは `stdio` モードではクライアントに起動・停止される一時的なプロセスであり、
-`APScheduler` 等の時間ベーススケジューラでは「実行予定時刻にプロセスが存在しない」
-リスクが高い。そのため、**イベント駆動型のレイジー・クリーンアップ**を採用する。
+### 6.2 Event-driven cleanup
 
-**トリガー条件（いずれかを満たしたとき、非同期でクリーンアップタスクをキック）:**
+Local stdio MCP is an ephemeral process started/stopped by its client. A
+time-based scheduler such as APScheduler may have no running process at the
+scheduled time. Use event-driven lazy cleanup instead.
 
-| トリガー | 条件 |
-|---|---|
-| 初回起動 | 前回クリーンアップからの経過日数が 1 日以上（`last_cleanup_at` を DB に永続化） |
-| 保存回数 | `memory_save` の累積呼び出し回数が閾値（デフォルト: 50）を超過 |
-| 明示的実行 | `memory_prune` ツールの呼び出し |
+**Triggers (start asynchronous cleanup when any is satisfied):**
 
-**実行されるジョブ:**
+| Trigger | Condition |
+| --- | --- |
+| First startup | At least 1 day since last cleanup (`last_cleanup_at` persisted in DB) |
+| Save count | Cumulative `memory_save` calls exceed threshold (default 50) |
+| Explicit execution | `memory_prune` call |
 
-| ジョブ | 処理 |
-|---|---|
-| Decay Scorer | 全 Active 記憶の複合スコア再計算。閾値以下をアーカイブ候補にマーク |
-| Auto Archiver | マークされた記憶を Archived に遷移。グラフノードに `archived` フラグ付与 |
-| Consolidator | Deduplicator がマークした統合候補（類似度 0.85〜0.89）のマージ、および**Deduplicator のレースコンディションをすり抜けて登録された重複記憶（類似度 ≥ 0.90）の自己修復（事後的な Append-only 置換と SUPERSEDES エッジの作成）**を行う |
-| Purger | Archived 後 N 日経過した記憶を物理削除（Storage + Graph 連動）。Graph からノードを削除する際、そのノードが関与する全エッジ（`SUPERSEDES` などの依存エッジを含む）は確実にカスケード削除し（Neo4jの場合は `DETACH DELETE` などを利用）、データモデル上にダングリングエッジ（孤立した不正なエッジ）が残らないことを担保する。 |
-| Stats Collector | DB 使用量・記憶数・平均スコア等の統計記録 |
+**Jobs:**
 
-**非同期タスクのエラーハンドリング**:
+| Job | Processing |
+| --- | --- |
+| Decay Scorer | Recalculate all active composite scores; mark below-threshold candidates |
+| Auto Archiver | Transition marked memories to Archived; set graph-node `archived` flag |
+| Consolidator | Merge candidates marked by Deduplicator (similarity 0.85–0.89); self-heal duplicate memories that escaped deduplication races (similarity ≥ 0.90) using retrospective append-only replacement and SUPERSEDES edges |
+| Purger | Physically delete memories N days after archiving, coordinating storage and graph; cascade all incident edges including SUPERSEDES dependencies (e.g. Neo4j DETACH DELETE), leaving no dangling edges |
+| Stats Collector | Record database usage, memory count, average score, etc. |
 
-- クリーンアップタスクは `asyncio.create_task()` で生成されるが、サイレントフェイルを防ぐため、`Task.add_done_callback()` を使用してエラーハンドラを登録する。
-- 例外が発生した場合は、標準エラー出力またはロガーに完全なトレースバックを出力し、異常を明示化する。
-- ロック機構（`cleanup_running`）は `try...finally` ブロックを用いて、タスクが成功・失敗・キャンセルのいずれで終了しても確実に解放されるように実装する。
+**Asynchronous task error handling:**
 
-**実装上の注意:**
+- Create cleanup tasks with `asyncio.create_task()`; register error handlers
+  via `Task.add_done_callback()` to avoid silent failure.
+- Emit complete tracebacks to stderr/logger for exceptions in the local
+  diagnostic contract; remote output must obey its stricter log boundary.
+- Use `try...finally` so the `cleanup_running` lock state is released on
+  success, failure or cancellation.
 
-- `last_cleanup_at` と `save_count` はメモリではなく **DB に永続化** する（プロセス寿命が短いため）
-- クリーンアップは `asyncio.create_task()` で非同期実行し、ツール応答をブロックしない
-- `APScheduler` は不要（依存パッケージから除去）
+**Implementation notes:**
 
-**グレースフル・シャットダウン:**
+- Persist `last_cleanup_at` and `save_count` in the DB rather than memory
+  because process lifetimes are short.
+- Run cleanup asynchronously using `asyncio.create_task()` without blocking
+  tool responses.
+- APScheduler is unnecessary and must not be a dependency.
 
-`stdio` モードの MCP サーバーはエージェント側の判断で突然終了（Kill）される可能性がある。
-進行中のクリーンアップタスクのデータ破損を防ぐため、以下を実装する:
+**Graceful shutdown:**
 
-- FastMCP の lifecycle / lifespan hook を優先し、そこで shutdown cleanup を実行する
-- アプリケーション側で `SIGINT` / `SIGTERM` を扱う場合でも、既存の transport / サーバー実装がシグナルを所有しているときは無条件に上書きしない
-- 進行中のクリーンアップタスクがあれば、タイムアウト付き（5秒）で完了を待機する
-- タイムアウト時はタスクをキャンセルし、各アダプターの `dispose()` も 5 秒以内に収束させる
-- `dispose()` 経路では未コミットトランザクションのロールバックと `cleanup_running` 状態の整合性回復を行う
+A local stdio server may be abruptly killed by the agent. To prevent
+corruption from running cleanup tasks:
 
-**冪等性の要件:**
+- Prefer FastMCP lifecycle/lifespan hooks for shutdown cleanup.
+- If the application handles SIGINT/SIGTERM, do not unconditionally replace
+  signal handlers owned by the transport/server.
+- Wait at most 5 seconds for running cleanup tasks.
+- On timeout cancel tasks, and converge adapter `dispose()` within 5 seconds.
+- During disposal, roll back uncommitted transactions and restore consistent
+  `cleanup_running` state.
 
-各クリーンアップジョブ（Archiver, Purger, Consolidator 等）は**冪等**に実装する:
+**Idempotency requirements:**
 
-- 中断されても次回再実行時に同じ結果に収束すること
-- バッチ処理は小さなチャンク（例: 100件ずつ）でコミットし、単一の巨大トランザクションを避ける
-- 処理済みレコードのスキップ条件を明示的にクエリに含める
+Each cleanup job (Archiver, Purger, Consolidator, etc.) must be idempotent.
 
-**複数プロセス間の排他制御（SQLite モード）:**
+- After interruption, subsequent execution converges to the same result.
+- Commit in small batches (e.g. 100 records), avoiding huge transactions.
+- Explicitly include skip conditions for already processed records in queries.
 
-複数エージェントが同一 SQLite DB に対して同時にクリーンアップを実行するリスク（SQLITE_BUSY等のロック競合）を防ぐため、Pythonの `filelock` ライブラリ等を利用したOSレベルのファイルロックを導入する。
-DBファイルと同一ディレクトリに専用のロックファイル（例: `cleanup.lock`）を作成し、クリーンアップ開始前にこのファイルのロック取得を試行する。ロックが取得できない（他プロセスが実行中）場合は即座にスキップすることで、DBへの不要なアクセスを防ぎ安全な排他制御を実現する。
+**Cross-process exclusion (SQLite):**
 
-**Stale Lock 自動リカバリ基盤の必須実装**:
-`filelock` をそのまま使用するだけでは、プロセスがSIGKILL等で強制終了された場合、環境やファイルシステムによってはロックファイルが残留し（Stale Lock）、以降のクリーンアップが永久に実行されなくなるデッドロックの危険性がある。これを防ぐため、`filelock` をラップした専用のロック管理基盤（例: `StaleAwareFileLock`）を実装すること。
-ロック取得試行前にロックファイルの最終更新時刻（mtime）をチェックし、設定された有効期限（例: 10分、設定値 `STALE_LOCK_TIMEOUT_SECONDS` を導入）を超過している場合は、古いプロセスがクラッシュしたとみなして安全にロックファイルを強制削除・再取得する機構を備えなければならない。
-この際、複数プロセスが同時に古いロックを検出し、削除と再取得を競合して実行する TOCTOU（Time-of-Check to Time-of-Use）のレースコンディションを防ぐため、以下のガード処理を必須とする：
-1. ファイル削除時の `FileNotFoundError` を安全にハンドリングする（他プロセスが既に削除した場合は処理を継続）。
-2. ファイル削除後からロック取得（`filelock.acquire()`）までの間に他プロセスがロックを取得する可能性を考慮し、ロック取得後に再度 `mtime` または作成されたファイルを検証して、自身が取得したロックが本当に新規の正当なものであることを確認するか、あるいは `filelock` の原子性を活用して削除後直ちに `acquire()` に委ねる堅牢なフローを構築すること。
+Prevent simultaneous cleanup by multiple agents using the same SQLite DB
+and resulting lock contention (SQLITE_BUSY, etc.) with OS-level file locking,
+e.g. Python's filelock. Create a dedicated lock file (e.g. `cleanup.lock`) in
+the DB file's directory. Attempt acquisition before cleanup. If another
+process holds it, skip immediately to avoid unnecessary DB access.
 
-OSレベルのロックを取得するコードは、後続のDBアクセス処理全体を `try...finally` ブロックでラップし、正常終了時だけでなくエラーやクラッシュ時（例外発生時）にも、最終的にOSレベルのファイルロックが確実に解放されるよう実装しなければならない。なお、OSレベルのファイルロック自体がプロセス異常終了時にもOSによって解放される性質（例: `fcntl` や `flock` ベースのファイルロック）を持つことが前提となる。
+**Mandatory stale-lock recovery:**
+Using filelock alone may leave a stale lock file after a process is forcibly
+terminated (e.g. SIGKILL), depending on the filesystem/environment, risking
+permanent cleanup starvation. Provide a dedicated lock manager such as
+`StaleAwareFileLock` wrapping filelock. Before acquiring, check mtime; when
+older than the configured expiration (e.g. 10 minutes,
+`STALE_LOCK_TIMEOUT_SECONDS`), support safe removal/reacquisition assuming
+the previous process crashed. Prevent TOCTOU races when multiple processes
+detect/remove/reacquire a stale lock:
 
-さらに、クライアントの再起動などによる状態のリセットやプロセスクラッシュ時の復旧、状態の永続化のため、ロック取得後にDB内の `lifecycle_state` テーブル（ID=1の単一行制約）に対しても状態を記録する。OSロック取得済みのプロセスが唯一の書き込みプロセスであることが保証されているため、DBの状態によらず強制的に上書き（無条件UPDATE）する。
+1. Handle `FileNotFoundError` during removal safely (continue if another
+   process already removed it).
+2. Account for another process acquiring between removal and
+   `filelock.acquire()`: revalidate mtime or created file after acquisition
+   to confirm the acquired lock is new and legitimate, or immediately rely on
+   filelock's atomic acquire after deletion.
+
+Wrap subsequent database operations in `try...finally` after OS lock
+acquisition, releasing it on normal completion or exceptions. This assumes an
+OS lock that is released by the OS after abnormal process termination (e.g.
+fcntl/flock).
+
+After acquiring the OS lock, record persistent state in the DB
+`lifecycle_state` table (single row, ID=1) to support recovery from client
+restart/process crash. The design assumes the OS lock guarantees the sole
+cleanup writer; overwrite DB cleanup state unconditionally:
 
 ```sql
--- OSロック取得後は無条件でDB状態を更新（OSロックが排他制御を保証するため）
+-- After OS-lock acquisition, unconditionally update DB state (OS lock guarantees exclusion).
 UPDATE lifecycle_state
 SET cleanup_running = 1, cleanup_started_at = datetime('now')
 WHERE id = 1;
 ```
 
-クリーンアップ完了時、または失敗時は、まずDBの `cleanup_running = 0` へのリセットとコミットを行い、その後、`finally` ブロック等の保証されたクリーンアップパスにてOSレベルのファイルロックを解放する。DBの更新に失敗した場合（例: I/Oエラー）であっても、OSレベルのロックは解放しなければならない。
+On completion or failure, first reset `cleanup_running = 0` and commit, then
+release the OS lock on a guaranteed cleanup path (finally, etc.). Release the
+OS lock even if the database update fails (e.g. I/O error).
 
-**複数プロセス間の排他制御（PostgreSQL モード）:**
+**Cross-process exclusion (PostgreSQL):**
 
-PostgreSQL では `lifecycle_state.cleanup_running` の論理フラグに加えて、
-セッション単位の advisory lock を取得できた場合のみクリーンアップを実行する。
+In addition to the logical `lifecycle_state.cleanup_running` flag, only run
+cleanup after obtaining a session-level advisory lock.
 
 ```sql
 SELECT pg_try_advisory_lock(hashtext('cleanup_lock'));
--- false の場合は他プロセスが実行中のためスキップ
+-- If false, skip because another process is running cleanup.
 ```
 
-完了時は `pg_advisory_unlock(...)` を呼び出し、SQLite と同様に stale-lock timeout の考え方を維持する。
+Call `pg_advisory_unlock(...)` on completion and retain the stale-lock timeout
+concept as for SQLite.
 
-**Consolidator による自己修復（Self-healing）の実装・運用要件:**
+**Consolidator self-healing implementation and operations requirements:**
 
-- **検出戦略**: 
-  - **問題**: 毎回対象ノードに対して全件のベクトル走査（フルスキャン）を行うのは計算量が膨大となり非効率である。
-  - **解決策**: スライディングウィンドウ方式（例：直近 N 時間・あるいは前回クリーンアップ以降に `Active` で作成・更新された記憶ノード）をトリガーとして対象を絞り込む。
-  - **実装（二段階フィルタリング）**:
-    1. **HNSWインデックス活用**: DB側のHNSWインデックス機能（PostgreSQLの `ORDER BY embedding <=> $1 LIMIT $2` や sqlite-vec の `MATCH` クエリ）を活用した効率的なバッチクエリによって候補を絞り込む。
-    2. **厳密フィルタリング**: その後アプリ側で閾値（≥ 0.90）による厳密なフィルタリングを行う。
-- **パフォーマンスとスコープ**: データセットが大規模（1万〜10万件以上）な場合、Consolidator 1回あたりの処理件数（バッチサイズ）に上限（例: 100〜500件）を設け、超過分は次回のクリーンアップサイクルに持ち越す（バックオフ/スロットリング）。
-- **優先順位**: 0.85〜0.89 の通常マージ処理よりも、類似度 ≥ 0.90 の自己修復（重複排除のすり抜け対応）を優先して実行する。
-- **監視ログとメトリクス**:
-  - 自己修復発動時は、`Self-healing: archived duplicate memory {id} due to similarity {score} (superseded by {new_id})` に相当する構造化ログを `INFO` または `WARNING` レベルで出力する。
-  - 監視用メトリクスとして `self_healing_duplicate_count` を記録し、Stats Collector で集計・永続化する。
+- **Detection strategy:**
+  - Problem: scanning every vector for each candidate is computationally
+    expensive and inefficient.
+  - Solution: use a sliding window (e.g. last N hours or active nodes created/
+    updated since last cleanup).
+  - Two-stage filtering:
+    1. Efficient batch candidate queries using DB HNSW functionality
+       (PostgreSQL `ORDER BY embedding <=> $1 LIMIT $2` or sqlite-vec `MATCH`).
+    2. Exact application-side threshold filtering (≥ 0.90).
+- **Performance and scope:** For large datasets (10,000–100,000+ records),
+  cap processing per Consolidator execution (e.g. batch size 100–500), deferring
+  excess to the next cleanup cycle (backoff/throttling).
+- **Priority:** Process self-healing for escaped duplicates (similarity ≥ 0.90)
+  before ordinary merges (0.85–0.89).
+- **Monitoring logs and metrics:**
+  - Log self-healing at INFO or WARNING with structured information equivalent
+    to `Self-healing: archived duplicate memory {id} due to similarity {score} (superseded by {new_id})`,
+    subject to the remote log boundary.
+  - Record `self_healing_duplicate_count`; aggregate and persist it via Stats Collector.
 
-### 6.3 Decay Scorer 仕様
+<a id="63-decay-scorer-仕様"></a>
+
+### 6.3 Decay Scorer specification
 
 ```python
 composite_score = (
-    0.5 × semantic_relevance +   # 最終検索時のスコア
-    0.3 × recency +               # 0.5 ^ (経過日数 / HALF_LIFE_DAYS)
-    0.2 × importance_score         # 重要度
+    0.5 × semantic_relevance +   # Score at last search
+    0.3 × recency +               # 0.5 ^ (elapsed days / HALF_LIFE_DAYS)
+    0.2 × importance_score         # Importance
 )
 ```
 
-`composite_score ≤ ARCHIVE_THRESHOLD` の記憶がアーカイブ候補となる。
+Memories with `composite_score ≤ ARCHIVE_THRESHOLD` are archive candidates.
 
-### 6.4 設定パラメータ
+<a id="64-設定パラメータ"></a>
 
-| パラメータ | デフォルト値 | 説明 |
-|---|---|---|
-| `DECAY_HALF_LIFE_DAYS` | 30 | 時間減衰の半減期（日） |
-| `ARCHIVE_THRESHOLD` | 0.05 | この複合スコア以下でアーカイブ候補 |
-| `CONSOLIDATION_THRESHOLD` | 0.85 | 統合対象のコサイン類似度閾値 |
-| `PURGE_RETENTION_DAYS` | 90 | アーカイブ後の保持日数 |
+### 6.4 Configuration parameters
 
-### 6.5 将来の拡張ポイント
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `DECAY_HALF_LIFE_DAYS` | 30 | Temporal decay half-life (days) |
+| `ARCHIVE_THRESHOLD` | 0.05 | Composite score at or below which memory is a candidate |
+| `CONSOLIDATION_THRESHOLD` | 0.85 | Cosine similarity threshold for consolidation |
+| `PURGE_RETENTION_DAYS` | 90 | Retention days after archiving |
 
-初期実装には含めないが、アーキテクチャとして以下の拡張を想定:
+<a id="65-将来の拡張ポイント"></a>
 
-- **概念ドリフト検出**: `CONTRADICTS` リレーションの自動検出
-- **矛盾解決戦略**: 新情報を優先 / ユーザーに確認
-- **重要度の動的再評価**: アクセスパターンに基づく昇格・降格
+### 6.5 Future extension points
+
+Not included in the initial implementation, but architectural candidates:
+
+- **Concept drift detection:** Automatically detect `CONTRADICTS` relationships.
+- **Conflict resolution:** Prefer new information or consult the user.
+- **Dynamic importance reassessment:** Promote/demote based on access patterns.
 
 ---
 
-## 7. MCP インターフェース
+<a id="7-mcp-インターフェース"></a>
+
+## 7. MCP interface
 
 <a id="71-サーバー初期化"></a>
 

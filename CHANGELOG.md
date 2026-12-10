@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/yohi/chronos-graph/compare/v3.2.1...v3.3.0) (2026-12-10)
+
+
+### Features
+
+* **remote:** 認証付きリモート MCP Pilot を追加 ([#386](https://github.com/yohi/chronos-graph/issues/386)) ([#387](https://github.com/yohi/chronos-graph/issues/387)) ([47f3568](https://github.com/yohi/chronos-graph/commit/47f35682c73708de85bf5e6c3814442b47ccd8f7))
+
 ## [3.2.1](https://github.com/yohi/chronos-graph/compare/v3.2.0...v3.2.1) (2026-09-16)
 
 

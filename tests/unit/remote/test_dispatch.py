@@ -326,3 +326,38 @@ async def test_limiter_drain_waits_then_cancels() -> None:
     assert done.is_set()
     assert cancelled == 1
     assert limiter.in_flight == 0
+
+
+def _concurrency_probe() -> tuple[MagicMock, dict[str, int]]:
+    """memory_save / memory_search の同時実行数を記録するサーバーモック。"""
+    state = {"save_now": 0, "save_max": 0, "search_during_save": 0}
+    server = make_server()
+
+    async def save(**_: Any) -> str:
+        state["save_now"] += 1
+        state["save_max"] = max(state["save_max"], state["save_now"])
+        await asyncio.sleep(0.05)
+        state["save_now"] -= 1
+        return json.dumps({"saved": 1, "results": []})
+
+    async def search(**_: Any) -> str:
+        if state["save_now"]:
+            state["search_during_save"] += 1
+        return json.dumps({"results": []})
+
+    server.memory_save.side_effect = save
+    server.memory_search.side_effect = search
+    return server, state
+
+
+@pytest.mark.asyncio
+async def test_saves_are_serialized_but_search_is_not_blocked() -> None:
+    """同時保存のグラフエッジ外部キー競合を避けるため、保存は 1 本ずつ実行する。"""
+    server, state = _concurrency_probe()
+    dispatcher, _ = make_dispatcher(server, max_slots=8)
+    calls = [dispatcher.handle(call("memory_save", {"content": f"c{i}"})) for i in range(4)]
+    calls.append(dispatcher.handle(call("memory_search", {"query": "q"})))
+    results = await asyncio.gather(*calls)
+    assert all(not text_of(r)[0] for r in results)
+    assert state["save_max"] == 1
+    assert state["search_during_save"] == 1

@@ -8,6 +8,7 @@ codes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -112,6 +113,13 @@ class RemoteToolDispatcher:
         self._limiter = limiter
         self._timeout = settings.remote_request_timeout_seconds
         self._token_getter = token_getter
+        # Saves run one at a time. Concurrent saves of different content race in
+        # the shared ingestion pipeline: one save's GraphLinker can target another
+        # save's committed memory before its graph node exists, failing the
+        # memory_edges foreign key and rolling the save back. Searches stay
+        # concurrent. The lock is taken inside the limited task, so a timed-out
+        # save keeps both its slot and its place until it finishes.
+        self._save_lock = asyncio.Lock()
 
     async def handle(self, req: types.CallToolRequest) -> types.ServerResult:
         started = time.monotonic()
@@ -127,6 +135,18 @@ class RemoteToolDispatcher:
             **_counts(name, payload) if error is None else {},
         )
         return _result(error, True) if error is not None else _result(payload, False)
+
+    async def _serialized_save(self, args: MemorySaveArgs, project: str) -> str:
+        # The server call is created under the lock, so a save refused as busy
+        # (coroutine closed before it starts) never leaves an unawaited call.
+        async with self._save_lock:
+            return await self._server.memory_save(
+                content=args.content,
+                source=args.source,
+                project=project,
+                tags=args.tags,
+                importance=args.importance,
+            )
 
     async def _dispatch(
         self, name: str, arguments: dict[str, object], token: AccessToken | None
@@ -144,13 +164,7 @@ class RemoteToolDispatcher:
         except AuthorizationDenied as denied:
             return "", denied.code
         if isinstance(args, MemorySaveArgs):
-            work = self._server.memory_save(
-                content=args.content,
-                source=args.source,
-                project=project,
-                tags=args.tags,
-                importance=args.importance,
-            )
+            work = self._serialized_save(args, project)
         else:
             work = self._server.memory_search(
                 query=args.query,

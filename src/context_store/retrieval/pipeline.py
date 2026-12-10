@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict, cast
 
 from context_store.models.memory import MemorySource, ScoredMemory
 from context_store.models.search import SearchStrategy
@@ -45,6 +45,10 @@ def _coerce_graph_score(raw_score: Any) -> float:
         except ValueError:
             score = 0.5
     return max(0.0, min(1.0, score))
+
+
+class SearchSourceError(RuntimeError):
+    """strict モードで検索ソース (vector/keyword/graph) が失敗したことを示す。"""
 
 
 class RetrievalPipeline:
@@ -122,6 +126,7 @@ class RetrievalPipeline:
         top_k: int = 10,
         max_tokens: int | None = None,
         strategy: SearchStrategy | None = None,
+        strict: bool = False,
     ) -> RetrievalResponse:
         """
         統合検索を実行
@@ -165,6 +170,7 @@ class RetrievalPipeline:
             query,
             top_k,
             strategy.vector_weight,
+            strict=strict,
             project=project,
         )
         keyword_task = self._safe_search(
@@ -172,25 +178,42 @@ class RetrievalPipeline:
             query,
             top_k,
             strategy.keyword_weight,
+            strict=strict,
             project=project,
         )
-        vector_results, keyword_results = await asyncio.gather(vector_task, keyword_task)
+        if strict:
+            # 一方が失敗しても開始済みの他方を管理外で走らせない。両方の終了を待って
+            # から最初の障害を送出する (リモートの WorkLimiter は親タスク終了で枠を解放する)。
+            gathered = await asyncio.gather(vector_task, keyword_task, return_exceptions=True)
+            for outcome in gathered:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            vector_results, keyword_results = cast(
+                tuple[list[ScoredMemory], list[ScoredMemory]], tuple(gathered)
+            )
+        else:
+            vector_results, keyword_results = await asyncio.gather(vector_task, keyword_task)
 
         # ステップ 3: グラフ検索 (ベクトル結果の上位3件を起点に実行)
         graph_memories: list[ScoredMemory] = []
         if strategy.graph_weight > 0 and vector_results:
             seed_ids = [r.memory.id for r in vector_results[:3]]
             try:
+                # strict はリモート専用。stdio の呼び出し形を変えないため True のときだけ渡す。
+                graph_extra: dict[str, bool] = {"strict": True} if strict else {}
                 graph_result = await self.graph_traversal.traverse(
                     seed_ids=seed_ids,
                     edge_types=None,
                     depth=strategy.graph_depth,
+                    **graph_extra,
                 )
                 # GraphResult のノードからメモリを取得し ScoredMemory に変換
                 if graph_result.nodes:
                     graph_memories = await self._resolve_graph_nodes(graph_result.nodes)
             except Exception as exc:
                 logger.error("Graph traversal failed: %s", exc, exc_info=True)
+                if strict:
+                    raise SearchSourceError("graph") from exc
                 # グラフ検索失敗時は空リストのまま続行 (degraded behavior)
 
         logger.info(
@@ -276,6 +299,8 @@ class RetrievalPipeline:
         query: str,
         top_k: int,
         weight: float,
+        *,
+        strict: bool = False,
         **kwargs: Any,
     ) -> list[ScoredMemory]:
         """重みが 0 のソースをスキップし、例外を空リストに変換"""
@@ -294,6 +319,8 @@ class RetrievalPipeline:
                 e,
                 exc_info=True,
             )
+            if strict:
+                raise SearchSourceError(type(e).__name__) from e
             return []
 
     async def _resolve_graph_nodes(

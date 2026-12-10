@@ -192,3 +192,36 @@ class TestGraphTraversal:
         passed_ids = call_args[1]["seed_ids"]
         expected_ids = [str(uid) for uid in seed_ids]
         assert passed_ids == expected_ids
+
+
+# --- PR #387 F-001: strict モードでは接続系障害を空結果に変換しない ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [ConnectionError, TimeoutError, OSError])
+async def test_strict_traverse_propagates_connection_failures(graph_adapter, exc_type):
+    graph_adapter.traverse.side_effect = exc_type("graph down")
+    traversal = GraphTraversal(graph_adapter=graph_adapter)
+    with pytest.raises(exc_type):
+        await traversal.traverse(seed_ids=["00000000-0000-0000-0000-000000000001"], strict=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [ConnectionError, TimeoutError, OSError])
+async def test_non_strict_traverse_keeps_graceful_degradation(graph_adapter, exc_type):
+    graph_adapter.traverse.side_effect = exc_type("graph down")
+    traversal = GraphTraversal(graph_adapter=graph_adapter)
+    result = await traversal.traverse(seed_ids=["00000000-0000-0000-0000-000000000001"])
+    assert result.nodes == [] and result.partial is True
+
+
+@pytest.mark.asyncio
+async def test_strict_traverse_keeps_adapter_partial_result(graph_adapter):
+    """アダプターが返す正当な部分探索結果 (時間制限) は strict でも障害扱いしない。"""
+    partial = GraphResult(nodes=[], edges=[], traversal_depth=1, partial=True, timeout=True)
+    graph_adapter.traverse.return_value = partial
+    traversal = GraphTraversal(graph_adapter=graph_adapter)
+    result = await traversal.traverse(
+        seed_ids=["00000000-0000-0000-0000-000000000001"], strict=True
+    )
+    assert result is partial

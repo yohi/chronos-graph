@@ -48,6 +48,7 @@ class GraphTraversal:
         seed_ids: list[UUID] | list[str],
         edge_types: list[str] | None = None,
         depth: int | None = None,
+        strict: bool = False,
     ) -> GraphResult:
         """
         グラフをトラバース
@@ -56,6 +57,8 @@ class GraphTraversal:
             seed_ids: 起点ノードID
             edge_types: フィルタするエッジタイプ（Noneで全タイプ）
             depth: トラバーサルの深さ（Noneでデフォルト値）
+            strict: True の場合、接続系障害を空結果に変換せず送出する (リモート用)。
+                アダプターが返す正当な部分探索結果 (時間制限) はそのまま返す。
 
         Returns:
             GraphResult: トラバーサル結果
@@ -79,6 +82,8 @@ class GraphTraversal:
             return result
 
         except (ConnectionError, TimeoutError, OSError) as exc:
+            if strict:
+                raise
             # Graceful Degradation: 接続系の期待された障害のみ空結果に変換
             # RUF010: f-string や str() ではなく、フォーマット指定子を使用
             logger.warning(

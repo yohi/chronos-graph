@@ -605,13 +605,20 @@ FastMCP を使用. 重いモジュール（sentence-transformers 等）は**遅�
 
 ### 7.1.1 トランスポート
 
-初期実装は `stdio`（標準入出力）モードのみサポートする。
+既定のエントリーポイント `context-store` は `stdio`（標準入出力）モードで動作する。
+stdio の挙動・ツール一覧・ログはリモートモードの追加によって変わらない。
 
-将来の拡張として以下を計画（v2.1 以降）:
+リモートモード（Issue #386 Pilot）は別エントリーポイント `context-store-remote` で
+明示的に有効化する（`REMOTE_ENABLED=true` 必須、既定は無効でフェイルクローズ）。
 
-- HTTP/SSE トランスポート（`uvicorn` ベース、`--transport sse` オプション）
-- 認証層（Bearer Token / MCP 標準認証準拠）
-- 複数PC間での記憶共有（クラウドネイティブ構成）
+- トランスポート: Streamable HTTP（stateless、JSON 応答、単一エンドポイント `REMOTE_PATH`）
+- 認証: 静的スコープ付き Bearer Credential（`cgr_…`）。Credential ごとに Principal・
+  単一 Project・許可ツール・有効期限・失効を持ち、Project はサーバー側で決定する
+- 公開ツール: `memory_save` と `memory_search` のみ。未対応引数は `invalid_arguments`
+- 構成: SQLite + インメモリキャッシュ + ローカル埋め込みモデル（オフライン強制）
+
+詳細なデプロイ契約・エラーコード・運用手順は [docs/remote-mcp.md](docs/remote-mcp.md) を参照。
+OAuth、stateful セッション、MCP 2026-07-28 は対象外。
 
 ### 7.2 ツール一覧
 
@@ -1324,6 +1331,20 @@ GRAPH_TRAVERSAL_TIMEOUT_SECONDS=2.0
 SQLITE_MAX_CONCURRENT_CONNECTIONS=5
 SQLITE_MAX_QUEUED_REQUESTS=20        # セマフォ取得待ちの最大キュー数 (超過時は即時拒否)
 SQLITE_ACQUIRE_TIMEOUT=2.0           # seconds (セマフォ取得待ちタイムアウト)
+
+# === Remote MCP (context-store-remote のみ。stdio では無視される) ===
+REMOTE_ENABLED=false                 # true で context-store-remote の起動を許可
+REMOTE_HOST=127.0.0.1
+REMOTE_PORT=8765
+REMOTE_PATH=/mcp
+REMOTE_CREDENTIALS_FILE=             # 読み取り専用ディレクトリマウント内の registry.json
+REMOTE_ALLOWED_HOSTS=                # 必須。カンマ区切り (例: 127.0.0.1:*,localhost:*)
+REMOTE_ALLOWED_ORIGINS=              # カンマ区切り。空なら Origin 付き要求を拒否
+REMOTE_MAX_CONCURRENT_REQUESTS=8     # 超過時はツールエラー busy
+REMOTE_REQUEST_TIMEOUT_SECONDS=30    # 超過時はツールエラー timeout (保存結果は不定)
+REMOTE_MAX_REQUEST_BODY_BYTES=262144
+REMOTE_SHUTDOWN_GRACE_SECONDS=50     # 停止時の総予算。REQUEST_TIMEOUT + 8 以上
+REMOTE_MODEL_REVISION=               # 必須。モデルマニフェストの revision と一致すること
 ```
 
 ---

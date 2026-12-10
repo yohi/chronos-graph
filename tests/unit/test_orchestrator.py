@@ -816,3 +816,64 @@ class TestOutboxWorkerLifecycle:
 
         # cleanup
         await orch.dispose()
+
+
+# --- Issue #386: リモートランタイム向けプローブと strict 検索 ---
+
+
+@pytest.mark.asyncio
+async def test_health_check_true_when_storage_responds() -> None:
+    orch, *_ = await _build_orchestrator()
+    assert await orch.health_check() is True
+
+
+@pytest.mark.asyncio
+async def test_health_check_false_on_error_or_timeout() -> None:
+    import asyncio
+
+    storage = _make_mock_storage()
+    orch, *_ = await _build_orchestrator(storage=storage)
+    storage.get_vector_dimension.side_effect = RuntimeError("db down")
+    assert await orch.health_check() is False
+
+    async def slow() -> int:
+        await asyncio.sleep(1)
+        return 1
+
+    storage.get_vector_dimension.side_effect = slow
+    assert await orch.health_check(timeout=0.05) is False
+
+
+@pytest.mark.asyncio
+async def test_health_check_prefers_uncached_ping() -> None:
+    """ping() を持つアダプターでは、キャッシュされ得る次元取得ではなく ping を使う。"""
+
+    class PingStorage(MagicMock):
+        async def ping(self) -> None:
+            raise RuntimeError("db down")
+
+    storage = PingStorage()
+    storage.get_vector_dimension = AsyncMock(return_value=None)
+    storage.dispose = AsyncMock()
+    orch, *_ = await _build_orchestrator(storage=storage)
+    storage.get_vector_dimension.reset_mock()
+    assert await orch.health_check() is False
+    storage.get_vector_dimension.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_probe_embedding_dimension_uses_real_output_length() -> None:
+    embedding = _make_mock_embedding(dimension=1536)
+    orch, *_ = await _build_orchestrator(embedding=embedding)
+    embedding.embed = AsyncMock(return_value=[0.0] * 7)
+    assert await orch.probe_embedding_dimension() == 7
+
+
+@pytest.mark.asyncio
+async def test_search_passes_strict_to_pipeline() -> None:
+    retrieval = _make_mock_retrieval_pipeline()
+    orch, *_ = await _build_orchestrator(retrieval_pipeline=retrieval)
+    await orch.search("q", project="p", strict=True)
+    assert retrieval.search.await_args.kwargs["strict"] is True
+    await orch.search("q", project="p")
+    assert retrieval.search.await_args.kwargs["strict"] is False

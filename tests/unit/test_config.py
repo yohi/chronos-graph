@@ -432,3 +432,27 @@ class TestBatchConfig:
         monkeypatch.setenv("BATCH_MAX_CONCURRENT_JOBS", "0")
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **default_settings)
+
+
+def test_remote_settings_defaults(monkeypatch, default_settings):
+    """Issue #386: リモート MCP 設定は既定で無効かつ安全側の値を持つ。"""
+    s = Settings(_env_file=None, openai_api_key=default_settings["openai_api_key"])
+
+    assert s.remote_enabled is False
+    assert s.remote_host == "127.0.0.1"
+    assert s.remote_port == 8765
+    assert s.remote_path == "/mcp"
+    assert s.remote_credentials_file == ""
+    assert s.remote_allowed_hosts == []
+    assert s.remote_allowed_origins == []
+    assert s.remote_max_concurrent_requests == 8
+    assert s.remote_request_timeout_seconds == 30
+    assert s.remote_max_request_body_bytes == 262144
+    assert s.remote_shutdown_grace_seconds == 50
+    assert s.remote_model_revision == ""
+
+
+def test_remote_allowed_hosts_accepts_comma_separated_env(monkeypatch, default_settings):
+    monkeypatch.setenv("REMOTE_ALLOWED_HOSTS", "chronos.lan:8443, 127.0.0.1:*")
+    s = Settings(_env_file=None, openai_api_key=default_settings["openai_api_key"])
+    assert s.remote_allowed_hosts == ["chronos.lan:8443", "127.0.0.1:*"]

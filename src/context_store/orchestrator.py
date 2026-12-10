@@ -273,6 +273,7 @@ class Orchestrator:
         memory_type: str | None = None,
         top_k: int = 10,
         max_tokens: int | None = None,
+        strict: bool = False,
     ) -> RetrievalResponse:
         """コンテキストを検索する。
 
@@ -287,6 +288,7 @@ class Orchestrator:
                 WARNING ログを出して無視する。将来の拡張のために受け取る。
             top_k: 返す最大件数。
             max_tokens: 最大トークン数。
+            strict: True の場合、検索ソースの障害を空結果にせず例外として伝える。
 
         Returns:
             検索結果の dict。
@@ -312,6 +314,7 @@ class Orchestrator:
             top_k=top_k,
             max_tokens=max_tokens,
             strategy=adjusted_strategy,
+            strict=strict,
         )
         return result
 
@@ -439,6 +442,29 @@ class Orchestrator:
     async def list_projects(self) -> list[str]:
         """プロジェクト一覧を返す。"""
         return await self._storage.list_projects()
+
+    async def health_check(self, timeout: float = 2.0) -> bool:
+        """ストレージが応答するかを確認する (リモート readiness 用)。
+
+        キャッシュを使わない ``ping()`` を持つアダプター (SQLite) では毎回 DB へ
+        問い合わせる。空の DB は正常として扱う。
+        """
+        # インスタンス属性ではなく型で判定する (モックの自動属性を誤検出しないため)。
+        ping = getattr(type(self._storage), "ping", None)
+        try:
+            async with asyncio.timeout(timeout):
+                if callable(ping):
+                    await ping(self._storage)
+                else:
+                    await self._storage.get_vector_dimension()
+        except Exception:
+            return False
+        return True
+
+    async def probe_embedding_dimension(self) -> int:
+        """固定文字列を埋め込み、実際の出力次元を返す (DB ロック外で実行)。"""
+        vector = await self._embedding_provider.embed("chronos remote readiness probe")
+        return len(vector)
 
     @property
     def url_fetch_concurrency(self) -> int:

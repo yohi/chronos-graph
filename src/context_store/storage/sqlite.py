@@ -1118,6 +1118,14 @@ class SQLiteStorageAdapter:
         self._vector_dim = await self._load_vector_dim()
         return self._vector_dim
 
+    async def ping(self) -> None:
+        """Query the database without the dimension cache (remote readiness).
+
+        An empty database (no stored vectors yet) is healthy.
+        """
+        self._ensure_not_disposed()
+        await self._load_vector_dim()
+
     # ------------------------------------------------------------------
     # StorageAdapter: dispose
     # ------------------------------------------------------------------

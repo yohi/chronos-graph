@@ -1,0 +1,29 @@
+# Reference composition for the remote MCP pilot (Issue #386). Not a deployment.
+# Eternal owns the real composition. Contains no secrets: the credential
+# registry is provisioned on the host as a directory mounted read-only.
+services:
+  chronos-remote:
+    image: chronos-remote:pilot
+    build:
+      context: ../..
+      dockerfile: docker/remote/Dockerfile
+      args:
+        MODEL_REVISION: 18b60fb8c2b9df296fb4212bb7d23ef94e579cd3
+    environment:
+      REMOTE_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*"
+      LOG_LEVEL: INFO
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - chronos-data:/data
+      - ./credentials:/run/chronos/credentials:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 60s
+    mem_limit: 4g
+    cpus: 2
+    restart: unless-stopped
+
+volumes:
+  chronos-data:

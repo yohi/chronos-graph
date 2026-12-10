@@ -200,6 +200,8 @@ guidance, see [docs/embedding-models.md](docs/embedding-models.md).
   embedding models.
 - [Troubleshooting](docs/troubleshooting/) — operational problem solving.
 - [SPEC.md](SPEC.md) — normative technical specification.
+- [Remote MCP Pilot](docs/remote-mcp.md) — opt-in authenticated remote MCP
+  (`context-store-remote`) and its deployment contract.
 
 ---
 

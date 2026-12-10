@@ -1413,3 +1413,34 @@ class TestIncrementMemoryAccessCounts:
         assert first.access_count == 1
         assert second.access_count == 1
         assert third.access_count == 1
+
+
+# ---------------------------------------------------------------------------
+# ping (remote readiness): キャッシュを使わず DB へ問い合わせる
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ping_succeeds_on_empty_db(adapter):
+    assert await adapter.get_vector_dimension() is None
+    await adapter.ping()
+
+
+@pytest.mark.asyncio
+async def test_ping_queries_db_even_when_dimension_is_cached(adapter):
+    adapter._vector_dim = 768  # キャッシュ済み
+
+    async def broken() -> int | None:
+        raise RuntimeError("db down")
+
+    adapter._load_vector_dim = broken
+    assert await adapter.get_vector_dimension() == 768
+    with pytest.raises(RuntimeError):
+        await adapter.ping()
+
+
+@pytest.mark.asyncio
+async def test_ping_fails_after_dispose(adapter):
+    await adapter.dispose()
+    with pytest.raises(RuntimeError):
+        await adapter.ping()

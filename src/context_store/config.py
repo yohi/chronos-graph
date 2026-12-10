@@ -243,6 +243,37 @@ class Settings(BaseSettings):
 
         return origins if origins else default_origins
 
+    # --- Remote MCP (Issue #386) ---
+    remote_enabled: bool = Field(default=False, description="Enable context-store-remote")
+    remote_host: str = Field(default="127.0.0.1", description="Remote MCP bind host")
+    remote_port: int = Field(default=8765, ge=1, le=65535, description="Remote MCP bind port")
+    remote_path: str = Field(default="/mcp", description="Streamable HTTP endpoint path")
+    remote_credentials_file: str = Field(
+        default="", description="Credential registry path inside a read-only directory mount"
+    )
+    remote_allowed_hosts: list[str] = Field(
+        default_factory=list, description="Exact Host header values (comma-separated or list)"
+    )
+    remote_allowed_origins: list[str] = Field(
+        default_factory=list, description="Accepted Origin values (comma-separated or list)"
+    )
+    remote_max_concurrent_requests: int = Field(default=8, ge=1)
+    remote_request_timeout_seconds: float = Field(default=30, gt=0)
+    remote_max_request_body_bytes: int = Field(default=262144, ge=1024)
+    remote_shutdown_grace_seconds: float = Field(default=50, gt=0)
+    remote_model_revision: str = Field(default="", description="Expected embedding model revision")
+
+    @field_validator("remote_allowed_hosts", "remote_allowed_origins", mode="before")
+    @classmethod
+    def _parse_remote_list(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [item.strip() for item in v.split(",") if item.strip()]
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+        raise ValueError(f"expected a string or list, not {type(v)}")
+
     # --- URL Fetch (SSRF 対策) ---
     url_fetch_concurrency: int = Field(default=3, ge=1)
     allow_private_urls: bool = False

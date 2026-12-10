@@ -17,6 +17,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from context_store.config import Settings
+from context_store.remote.backup import BackupError, backup_sqlite
 from context_store.remote.credentials import (
     CredentialRegistry,
     RegistryStatus,
@@ -24,6 +25,7 @@ from context_store.remote.credentials import (
     hash_token,
     is_mount_point,
 )
+from context_store.remote.logging import install_remote_logging
 from context_store.remote.startup_checks import (
     RemoteConfigError,
     enforce_offline_env,
@@ -81,7 +83,21 @@ def _cmd_serve() -> int:
         return _fail(str(e))
     except ValidationError:
         return _fail("invalid configuration")
+    # The log boundary is in place before anything that may log payloads is imported.
+    install_remote_logging(settings.log_level)
     _serve(settings)
+    return 0
+
+
+def _cmd_backup(output: Path) -> int:
+    try:
+        settings = Settings(_env_file=None)  # type: ignore[call-arg]
+        backup_sqlite(Path(settings.sqlite_db_path), output)
+    except ValidationError:
+        return _fail("invalid configuration")
+    except BackupError as e:
+        return _fail(str(e))
+    sys.stdout.write("backup complete\n")
     return 0
 
 
@@ -91,12 +107,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the remote MCP server (default)")
     sub.add_parser("credential-generate", help="print a new token and its SHA-256 once")
     sub.add_parser("credential-hash", help="read a token from stdin and print its SHA-256")
+    backup = sub.add_parser("backup", help="write a consistent online copy of the SQLite database")
+    backup.add_argument("--output", required=True, type=Path, help="new file to create")
     args = parser.parse_args(argv)
 
     if args.command == "credential-generate":
         token = generate_token()
         sys.stdout.write(f"token: {token}\nsha256: {hash_token(token)}\n")
         return 0
+    if args.command == "backup":
+        return _cmd_backup(args.output)
     if args.command == "credential-hash":
         sys.stdout.write(hash_token(sys.stdin.readline().strip()) + "\n")
         return 0

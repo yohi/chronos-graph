@@ -8,6 +8,8 @@ codes.
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Callable
 from typing import Annotated, Literal
 
@@ -18,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from context_store.config import Settings
 from context_store.ingestion.guard import ContentRejected
 from context_store.remote.limits import BusyError, WorkLimiter, WorkTimeoutError
+from context_store.remote.logging import audit
 from context_store.server import ChronosServer
 
 ERROR_CODES = (
@@ -76,6 +79,21 @@ def authorize(tool: str, requested_project: str | None, token: AccessToken | Non
     return bound
 
 
+def _counts(tool: str, payload: str) -> dict[str, int | None]:
+    """Extract only the counts from a successful payload for the audit line."""
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if tool == "memory_save" and isinstance(data.get("saved"), int):
+        return {"saved_count": data["saved"]}
+    if tool == "memory_search" and isinstance(data.get("results"), list):
+        return {"result_count": len(data["results"])}
+    return {}
+
+
 def _result(text: str, is_error: bool) -> types.ServerResult:
     return types.ServerResult(
         types.CallToolResult(content=[types.TextContent(type="text", text=text)], isError=is_error)
@@ -96,10 +114,23 @@ class RemoteToolDispatcher:
         self._token_getter = token_getter
 
     async def handle(self, req: types.CallToolRequest) -> types.ServerResult:
-        payload, error = await self._dispatch(req.params.name, dict(req.params.arguments or {}))
+        started = time.monotonic()
+        token = self._token_getter()
+        name = req.params.name
+        payload, error = await self._dispatch(name, dict(req.params.arguments or {}), token)
+        audit(
+            credential_id=token.client_id if token is not None else None,
+            principal=token.subject if token is not None else None,
+            tool=name if name in ARG_MODELS else None,
+            decision=error or "allowed",
+            duration_ms=int((time.monotonic() - started) * 1000),
+            **_counts(name, payload) if error is None else {},
+        )
         return _result(error, True) if error is not None else _result(payload, False)
 
-    async def _dispatch(self, name: str, arguments: dict[str, object]) -> tuple[str, str | None]:
+    async def _dispatch(
+        self, name: str, arguments: dict[str, object], token: AccessToken | None
+    ) -> tuple[str, str | None]:
         """Return ``(payload, None)`` on success or ``("", error_code)``."""
         model = ARG_MODELS.get(name)
         if model is None:
@@ -109,7 +140,7 @@ class RemoteToolDispatcher:
         except ValidationError:
             return "", "invalid_arguments"
         try:
-            project = authorize(name, args.project, self._token_getter())
+            project = authorize(name, args.project, token)
         except AuthorizationDenied as denied:
             return "", denied.code
         if isinstance(args, MemorySaveArgs):

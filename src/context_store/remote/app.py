@@ -27,6 +27,7 @@ from context_store.remote.credentials import (
 )
 from context_store.remote.dispatch import RemoteToolDispatcher
 from context_store.remote.limits import WorkLimiter, shutdown_budget
+from context_store.remote.logging import enforce_log_boundary
 from context_store.remote.runtime import RemoteRuntime
 
 PARSE_ERROR = -32700
@@ -161,6 +162,8 @@ def build_remote_app(
     @asynccontextmanager
     async def process_lifespan(_: Starlette) -> AsyncIterator[None]:
         await runtime.start()
+        # Model loading may attach library handlers that bypass the root filter.
+        enforce_log_boundary()
         try:
             async with mcp.session_manager.run():
                 runtime.mark_ready()

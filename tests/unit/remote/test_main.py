@@ -48,6 +48,13 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, registry_path: Path) ->
     return values
 
 
+@pytest.fixture(autouse=True)
+def _no_global_log_install() -> Any:
+    """serve 経路の root ロガー置き換えをテスト間に漏らさない。"""
+    with patch.object(remote_main, "install_remote_logging") as installer:
+        yield installer
+
+
 def run_main(argv: list[str], capsys: pytest.CaptureFixture[str]) -> tuple[int, str, str]:
     code = remote_main.main(argv)
     out, err = capsys.readouterr()
@@ -187,3 +194,50 @@ def test_credential_hash_reads_stdin(
 
 def test_registry_document_fixture_is_valid() -> None:
     assert registry_document()["version"] == 1
+
+
+def test_serve_installs_log_boundary_before_serve(
+    env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    order: list[str] = []
+    with (
+        patch.object(
+            remote_main, "install_remote_logging", side_effect=lambda level: order.append(level)
+        ),
+        patch.object(remote_main, "_serve", side_effect=lambda s: order.append("serve")),
+    ):
+        code, _, _ = run_main([], capsys)
+    assert code == 0
+    assert order == ["INFO", "serve"]
+
+
+def test_backup_command_writes_consistent_copy(
+    env: dict[str, str], capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import sqlite3
+
+    src = Path(env["SQLITE_DB_PATH"])
+    with sqlite3.connect(src) as conn:
+        conn.execute("CREATE TABLE t (v TEXT)")
+        conn.execute("INSERT INTO t VALUES ('kept')")
+    out = tmp_path / "backup.db"
+    code, stdout, err = run_main(["backup", "--output", str(out)], capsys)
+    assert code == 0, err
+    with sqlite3.connect(out) as conn:
+        assert conn.execute("SELECT v FROM t").fetchall() == [("kept",)]
+    assert str(src) not in stdout + err
+
+
+def test_backup_command_refuses_existing_output(
+    env: dict[str, str], capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import sqlite3
+
+    sqlite3.connect(env["SQLITE_DB_PATH"]).close()
+    out = tmp_path / "exists.db"
+    out.write_bytes(b"keep")
+    code, _, err = run_main(["backup", "--output", str(out)], capsys)
+    assert code == 2
+    assert "destination already exists" in err
+    assert str(out) not in err
+    assert out.read_bytes() == b"keep"

@@ -167,7 +167,32 @@ warning log.
 | `URL_TIMEOUT_SECONDS` | `30` | No | URL fetch timeout. |
 | `URL_ALLOWED_CONTENT_TYPES` | `text/*,application/json` | No | Allowed response content types. |
 
-## 14. Context Store Hook (`agent_turn_hook.py`)
+## 14. Remote MCP (`context-store-remote` only)
+
+These variables are read only by the opt-in remote entry point. The stdio
+server (`context-store`) ignores them. See [remote-mcp.md](remote-mcp.md).
+
+| Variable | Default | Required | Description |
+| --- | --- | --- | --- |
+| `REMOTE_ENABLED` | `false` | Yes | Must be `true` or `context-store-remote` refuses to start. |
+| `REMOTE_HOST` | `127.0.0.1` | No | Bind address (`0.0.0.0` inside the container image). |
+| `REMOTE_PORT` | `8765` | No | Bind port. |
+| `REMOTE_PATH` | `/mcp` | No | Streamable HTTP endpoint path. |
+| `REMOTE_CREDENTIALS_FILE` | (empty) | Yes | `registry.json` inside a read-only directory mount. |
+| `REMOTE_ALLOWED_HOSTS` | (empty) | Yes | Comma-separated `Host` allow-list (e.g. `127.0.0.1:*,localhost:*`). |
+| `REMOTE_ALLOWED_ORIGINS` | (empty) | No | Comma-separated `Origin` allow-list; requests with other origins get 403. |
+| `REMOTE_MAX_CONCURRENT_REQUESTS` | `8` | No | Concurrent tool calls; beyond it the call returns `busy`. |
+| `REMOTE_REQUEST_TIMEOUT_SECONDS` | `30` | No | Per-call deadline; beyond it the call returns `timeout` (save outcome unknown). |
+| `REMOTE_MAX_REQUEST_BODY_BYTES` | `262144` | No | Larger request bodies get HTTP 413. |
+| `REMOTE_SHUTDOWN_GRACE_SECONDS` | `50` | No | Total shutdown budget; must be at least `REMOTE_REQUEST_TIMEOUT_SECONDS + 8`. |
+| `REMOTE_MODEL_REVISION` | (empty) | Yes | Must equal the `revision` in the model's `chronos-model.json`. |
+
+Remote mode also requires `STORAGE_BACKEND=sqlite`, `CACHE_BACKEND=inmemory`,
+`EMBEDDING_PROVIDER=local-model` with `LOCAL_MODEL_NAME` set to an absolute
+local model directory, and refuses `LOG_LEVEL=DEBUG`. `HF_HUB_OFFLINE` and
+`TRANSFORMERS_OFFLINE` are forced to `1`.
+
+## 15. Context Store Hook (`agent_turn_hook.py`)
 
 Used in `CHRONOS_INGESTION_MODE=all` to forward turn-end conversation logs to
 a compatible gateway. The hook is fail-soft: it always exits `0` so the host

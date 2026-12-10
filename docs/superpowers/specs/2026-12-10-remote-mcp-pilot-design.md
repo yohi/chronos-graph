@@ -1,8 +1,10 @@
 # Remote MCP Pilot (Issue #386) Design
 
-Status: DRAFT for Human Owner Checkpoint. Not approved for implementation.
+Status: Approved for limited implementation (HEAD 5805993). Implemented on
+`feature/386-remote-mcp-pilot-design`; see §11 for implementation deltas.
 Revision 2 (2026-12-10): limited correction for review findings RG-001 to
 RG-006 against SDK 1.29.0. Architecture A is unchanged.
+Revision 3 (2026-12-10): implementation deltas recorded in §11.
 
 ## 1. Intent
 
@@ -208,7 +210,7 @@ is an Owner decision (§2.1); stateful mode is not adopted automatically.
 | `REMOTE_MAX_CONCURRENT_REQUESTS` | `8` | Work slots (§6.5); excess gets tool error `busy` |
 | `REMOTE_REQUEST_TIMEOUT_SECONDS` | `30` | Response deadline per tool call |
 | `REMOTE_MAX_REQUEST_BODY_BYTES` | `262144` | Enforced by the request guard and passed to SDK `max_request_body_size` |
-| `REMOTE_SHUTDOWN_GRACE_SECONDS` | `35` | uvicorn graceful timeout and work drain deadline |
+| `REMOTE_SHUTDOWN_GRACE_SECONDS` | `50` | Total shutdown budget split between uvicorn graceful wait, limiter drain and dispose margin (§11) |
 | `REMOTE_MODEL_REVISION` | `""` | Expected model revision; must match the manifest |
 
 Existing settings keep their names and defaults.
@@ -382,7 +384,8 @@ HTTP surface
   `registry.refresh()` is `VALID`, and `Orchestrator.health_check()`
   (reads `get_vector_dimension()` with a 2s timeout) succeeds.
 - uvicorn runs with `proxy_headers=False`, `server_header=False`,
-  `access_log=False`, `timeout_graceful_shutdown=REMOTE_SHUTDOWN_GRACE_SECONDS`;
+  `access_log=False`,
+  `timeout_graceful_shutdown=REMOTE_REQUEST_TIMEOUT_SECONDS + 2` (§11);
   forwarded headers are never trusted.
 
 Request guard (pure ASGI, wraps `REMOTE_PATH` only, outside the SDK)
@@ -475,7 +478,7 @@ Egress
   read-only root filesystem compatible (writable `/data`, `/tmp` tmpfs);
   `HEALTHCHECK` on `/readyz`; `ENTRYPOINT ["context-store-remote"]`.
 - `docker/remote/compose.example.yml`: reference only (no secrets, loopback
-  publish, resource limits `cpus`/`mem_limit`, `stop_grace_period: 45s`,
+  publish, resource limits `cpus`/`mem_limit`, `stop_grace_period: 60s` (§11),
   credentials as a directory mount `:ro`). Eternal owns real composition.
 - Provenance: the contract is "full source commit + `docker build` with the
   pinned base digest, `uv.lock` and `MODEL_REVISION`". Registry publishing
@@ -516,7 +519,7 @@ Egress
 | --- | --- |
 | Transport | Streamable HTTP, stateless, JSON responses, single endpoint `REMOTE_PATH` |
 | Protocol revisions | `2025-11-25`, `2025-06-18`, `2025-03-26` (SDK 1.29 negotiation). Not `2026-07-28`. |
-| Client setting | OpenCode: `protocol: "legacy"` and `oauth: false` required; `auto` fallback is UNVERIFIED (Task 9 may record it) |
+| Client setting | OpenCode 2.4.2: `mcp.servers.<name>` form with `oauth: false`; `protocol: "legacy"` recommended, `auto` observed to fall back to legacy (Task 9). The flat `mcp.<name>` form loses `protocol`. |
 | Auth | `Authorization: Bearer cgr_…`; 401 for missing/unknown/revoked/expired or when the registry is not VALID |
 | Host/Origin | Exact allow-lists; violations rejected by the SDK |
 | Tools | `memory_save`, `memory_search`; unknown arguments rejected |
@@ -597,3 +600,39 @@ Residual risks:
 9. Timed-out work is not cancelled and keeps its slot (§6.5).
 10. Non-remote log records are reduced to logger/level/exception class (§6.5).
 11. Credentials directory path `/run/chronos/credentials/registry.json`.
+
+## 11. Implementation deltas (revision 3)
+
+Rulings made during implementation. Each one keeps the approved
+architecture and authorization boundary.
+
+- Shutdown budget (S3): `REMOTE_SHUTDOWN_GRACE_SECONDS` defaults to 50 and is
+  the total budget. uvicorn waits `REMOTE_REQUEST_TIMEOUT_SECONDS + 2`, the
+  limiter drains for the remainder minus a 5-second dispose margin, and
+  startup requires a total of at least the request timeout plus 8. Container
+  `stop_grace_period` is 60s. A running embedding thread cannot be
+  interrupted; dispose waits for it, bounded by the container kill.
+- Registry (S2): permissions and owner are checked on every `refresh()`, not
+  only when the content signature changes.
+- Search failures (S6): `memory_search` gains a remote-only `strict` flag
+  (`ChronosServer` → `Orchestrator` → `RetrievalPipeline`) that raises
+  `SearchSourceError` instead of degrading. Stdio never passes it, so its call
+  shape and behavior are unchanged. Zero results stay a success.
+- `ChronosServer(settings=None)` accepts injected settings. The remote entry
+  point builds `Settings(_env_file=None)` so a working-directory `.env` is
+  never read.
+- Ingestion guard rejections (`ContentRejected`) map to `invalid_arguments`
+  without a reason. The fixed error-code list is unchanged.
+- Log boundary: library loggers that own handlers with `propagate=False`
+  (torch, transformers) are redirected through the root filter at install time
+  and again after the runtime starts. Warnings are captured. The audit line
+  adds `ts`, and the audit logger stays at INFO at any `LOG_LEVEL`.
+- Success payloads (S5): `memory_save` returns the existing stdio JSON as §6.4
+  requires. That JSON includes the caller's own stored memory and its
+  embedding vector. A minimal remote save response is left to the Owner.
+- Container: final-stage `WORKDIR /data`, because `LifecycleManager` writes a
+  relative `.lifecycle.lock` and the root filesystem is read-only. A
+  per-Dockerfile ignore file allow-lists the build context. The lockfile
+  resolves CUDA-enabled torch, which makes the image 10.4 GB uncompressed; a
+  CPU-only lock is left to the Owner.
+- SDK (S1): stays on `mcp==1.29.0` (§8a).

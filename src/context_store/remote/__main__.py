@@ -40,7 +40,8 @@ def _fail(message: str) -> int:
     return 2
 
 
-def _serve(settings: Settings) -> None:
+def _serve(settings: Settings) -> bool:
+    """Run the server; return False when it never finished starting up."""
     import uvicorn
 
     from context_store.remote.app import build_remote_app
@@ -62,7 +63,11 @@ def _serve(settings: Settings) -> None:
         log_config=None,
         timeout_graceful_shutdown=math.ceil(shutdown_budget(settings).uvicorn_graceful),
     )
-    uvicorn.Server(config).run()
+    server = uvicorn.Server(config)
+    server.run()
+    # Server.run() returns normally when the lifespan startup fails (only
+    # uvicorn.run() turns that into a non-zero exit), so check it here.
+    return bool(server.started)
 
 
 def _check_registry(path: Path) -> None:
@@ -85,14 +90,15 @@ def _cmd_serve() -> int:
         return _fail(str(e))
     except ValidationError:
         return _fail("invalid configuration")
-    _serve(settings)
+    if not _serve(settings):
+        return _fail("server failed to start")
     return 0
 
 
 def _cmd_backup(output: Path) -> int:
     try:
         settings = Settings(_env_file=None)  # type: ignore[call-arg]
-        backup_sqlite(Path(settings.sqlite_db_path), output)
+        backup_sqlite(Path(settings.sqlite_db_path).expanduser(), output)
     except ValidationError:
         return _fail("invalid configuration")
     except BackupError as e:

@@ -126,10 +126,11 @@ def test_offline_enforced_before_serve(
 ) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_serve(settings: Any) -> None:
+    def fake_serve(settings: Any) -> bool:
         seen["hf"] = os.environ.get("HF_HUB_OFFLINE")
         seen["tf"] = os.environ.get("TRANSFORMERS_OFFLINE")
         seen["port"] = settings.remote_port
+        return True
 
     with patch.object(remote_main, "_serve", side_effect=fake_serve):
         code, _, _ = run_main([], capsys)
@@ -172,6 +173,21 @@ def test_uvicorn_config(env: dict[str, str]) -> None:
     server_cls.return_value.run.assert_called_once()
 
 
+@pytest.mark.parametrize(("started", "expected"), [(False, 2), (True, 0)])
+def test_serve_exit_code_reflects_startup(
+    env: dict[str, str], capsys: pytest.CaptureFixture[str], started: bool, expected: int
+) -> None:
+    """lifespan 起動失敗では Server.run() が正常に戻るため、started で判定する。"""
+    with (
+        patch("uvicorn.Server") as server_cls,
+        patch("context_store.remote.app.build_remote_app", return_value=MagicMock()),
+    ):
+        server_cls.return_value.started = started
+        code, _, err = run_main(["serve"], capsys)
+    assert code == expected
+    assert ("server failed to start" in err) is (not started)
+
+
 def test_credential_generate_prints_token_and_hash_only(
     capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -207,7 +223,7 @@ def test_serve_installs_log_boundary_before_serve(
         patch.object(
             remote_main, "_check_registry", side_effect=lambda p: order.append("registry")
         ),
-        patch.object(remote_main, "_serve", side_effect=lambda s: order.append("serve")),
+        patch.object(remote_main, "_serve", side_effect=lambda s: order.append("serve") or True),
     ):
         code, _, _ = run_main([], capsys)
     assert code == 0
@@ -244,3 +260,23 @@ def test_backup_command_refuses_existing_output(
     assert "destination already exists" in err
     assert str(out) not in err
     assert out.read_bytes() == b"keep"
+
+
+def test_backup_command_expands_home_in_source_path(
+    env: dict[str, str],
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    home = tmp_path / "home"
+    (home / ".context-store").mkdir(parents=True)
+    with sqlite3.connect(home / ".context-store" / "memories.db") as conn:
+        conn.execute("CREATE TABLE t (v TEXT)")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("SQLITE_DB_PATH", "~/.context-store/memories.db")
+    out = tmp_path / "home-backup.db"
+    code, _, err = run_main(["backup", "--output", str(out)], capsys)
+    assert code == 0, err
+    assert out.is_file()

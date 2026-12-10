@@ -1001,30 +1001,36 @@ class CacheAdapter(Protocol):
     async def dispose(self) -> None: ...
 ```
 
-#### キャッシュ無効化ルール
+<a id="キャッシュ無効化ルール"></a>
 
-キャッシュキー命名規則:
+#### Cache invalidation rules
 
-- 検索結果: `search:{project}:{query_hash}`
-- 個別記憶: `memory:{memory_id}`
-- 統計情報: `stats:{project}`
+Cache-key naming:
 
-データ変更時の無効化マッピング:
+- Search result: `search:{project}:{query_hash}`
+- Individual memory: `memory:{memory_id}`
+- Statistics: `stats:{project}`
 
-| 操作 | 無効化対象 |
-|---|---|
-| `save_memory` | `search:{project}:*`（プレフィックス一括）、`stats:{project}` |
-| `update_memory` | `memory:{id}`、`search:{project}:*`、`stats:{project}` |
-| `delete_memory` | `memory:{id}`、`search:{project}:*`、`stats:{project}` |
-| `memory_prune` | 全キャッシュをクリア |
+Invalidation on mutation:
 
-**プロセス間キャッシュの一貫性（SQLite + InMemoryCacheAdapter）:**
-複数のエージェント（プロセス）が同一の SQLite DB を共有する場合、単一プロセス内のキャッシュでは他プロセスの更新を検知できず、古いデータ（Stale Cache）を返すリスクがある。
-これを防ぐため、`StorageFactory` 内で `SQLiteCacheCoherenceChecker`（または同等の監視コンポーネント）を用いて、DB の `system_metadata` テーブルの `key = 'last_cache_update'` の `updated_at` をポーリングする。
-パフォーマンス劣化を防ぐため、ポーリングは `get` の呼び出し毎ではなく、設定可能な一定間隔（例: `CACHE_COHERENCE_POLL_INTERVAL_SECONDS` = 5秒）でのみ実行する。インメモリの最終更新時刻より DB 側の時刻が新しいことが検知された場合は、`CacheAdapter.clear()` を呼び出してインメモリキャッシュを一括クリアする。
+| Operation | Invalidate |
+| --- | --- |
+| `save_memory` | `search:{project}:*` (prefix invalidation), `stats:{project}` |
+| `update_memory` | `memory:{id}`, `search:{project}:*`, `stats:{project}` |
+| `delete_memory` | `memory:{id}`, `search:{project}:*`, `stats:{project}` |
+| `memory_prune` | All cache entries |
 
-`invalidate_prefix(prefix)` の Redis 実装は `KEYS` を使わず、`SCAN` + batched `DELETE` を用いる。
-疑似コード:
+**Cross-process cache coherence (SQLite + InMemoryCacheAdapter):**
+When multiple agents/processes share a SQLite DB, process-local caches cannot
+otherwise observe updates by other processes and may serve stale data. Use
+`SQLiteCacheCoherenceChecker` (or equivalent) in StorageFactory to poll
+`system_metadata.updated_at` for `key = 'last_cache_update'`. Poll at a
+configurable interval (e.g. `CACHE_COHERENCE_POLL_INTERVAL_SECONDS` = 5 seconds),
+not at every get, to avoid performance degradation. If the DB timestamp is
+newer than the in-memory timestamp, clear the in-memory cache via
+`CacheAdapter.clear()`.
+
+Redis `invalidate_prefix(prefix)` uses SCAN and batched DELETE, never KEYS:
 
 ```python
 cursor = 0
@@ -1036,63 +1042,94 @@ while True:
         break
 ```
 
-InMemory 実装はプレフィックス一致での安全なループ削除を行い、意味論を揃える。
-同時に、キーが膨大になった場合にイベントループをブロックせず、かつ `asyncio.Lock` の競合を長期化させないため、以下のいずれかのアプローチを必須とする:
-(a) ロックの一時解放・再取得（ロック取得 → 最大N件のキーを取得・削除 → ロック解放 → `await asyncio.sleep(0.001)` で他タスクへ制御を譲り、再度ロック取得のループを繰り返す）。
-(b) スナップショットベースの削除（ロックを短時間保持して削除対象キーのリストをスナップショットとして抽出し、ロックを解放した後に各対象キーを安全に削除する）。
-※ `asyncio.Lock` でのロック中における `await asyncio.sleep(0)` 単体による制御委譲は、他タスクが同じロックを待っている場合に飢餓状態（Starvation）を引き起こすため不十分であり、必ず上記いずれかのロック管理手段と組み合わせて実装すること。
+The InMemory implementation safely removes prefix-matching keys with equivalent
+semantics. To avoid blocking the event loop or holding an asyncio.Lock for
+too long with very large key counts, require one of these approaches:
 
-### 8.4 初期実装
+(a) Release/reacquire the lock: acquire, fetch/delete at most N keys, release,
+    yield to other tasks with `await asyncio.sleep(0.001)`, and repeat.
+(b) Snapshot-based deletion: briefly hold the lock to snapshot target keys,
+    release it, then safely delete each target.
 
-**フルモード（PostgreSQL + Neo4j + Redis）:**
+Yielding with `await asyncio.sleep(0)` while holding asyncio.Lock alone is
+insufficient because waiters on that lock can starve; combine it with one of
+the lock-management approaches above.
 
-- `PostgresStorageAdapter` — asyncpg ベース
-- `Neo4jGraphAdapter` — neo4j-python-driver (async) ベース
-- `RedisCacheAdapter` — redis-py (async) ベース
+<a id="84-初期実装"></a>
 
-**ライトウェイトモード（SQLite、ゼロコンフィグ）:**
+### 8.4 Initial implementations
 
-- `SQLiteStorageAdapter` — `sqlite-vec`（ベクトル検索）+ `FTS5`（全文検索）、単一ファイルで完結
-- `SQLiteGraphAdapter` — 同一 SQLite DB 内の `memory_edges` 結合テーブル + 再帰的 CTE によるグラフトラバーサル
-- `InMemoryCacheAdapter` — Python `dict` + `asyncio.Lock` による TTL 付きインメモリキャッシュ
+**Full mode (PostgreSQL + Neo4j + Redis):**
 
-ライトウェイトモードは `pip install` のみで動作し、Docker / 外部サービスを必要としない。
-`STORAGE_BACKEND` 環境変数で切り替える（デフォルト: `sqlite`）。
+- `PostgresStorageAdapter` — based on asyncpg.
+- `Neo4jGraphAdapter` — based on neo4j-python-driver (async).
+- `RedisCacheAdapter` — based on redis-py (async).
 
-#### SQLite 初期化 PRAGMA
+**Lightweight mode (SQLite, zero configuration):**
 
-`SQLiteStorageAdapter` / `SQLiteGraphAdapter` は、接続確立直後に以下の PRAGMA を強制実行する:
+- `SQLiteStorageAdapter` — sqlite-vec vector search and FTS5 full-text search
+  in one file, as specified in the original design.
+- `SQLiteGraphAdapter` — memory_edges join table in the same DB and recursive
+  CTE graph traversal.
+- `InMemoryCacheAdapter` — TTL cache using Python dict and asyncio.Lock.
+
+Lightweight mode needs only package installation, without Docker or external
+services. Select it with `STORAGE_BACKEND` (default sqlite). Use the supported
+uv-based installation and development paths in README and AGENTS.
+
+<a id="sqlite-初期化-pragma"></a>
+
+#### SQLite initialization PRAGMAs
+
+SQLiteStorageAdapter and SQLiteGraphAdapter must execute these PRAGMAs
+immediately after connecting:
 
 ```sql
-PRAGMA journal_mode=WAL;          -- 読み取り/書き込みの並行実行を許可
-PRAGMA busy_timeout=5000;          -- ロック競合時に最大5秒まで自動リトライ
-PRAGMA foreign_keys=ON;            -- memory_edges の参照整合性を強制
-PRAGMA synchronous=NORMAL;         -- WAL モードでは NORMAL で十分な耐久性
+PRAGMA journal_mode=WAL;          -- Allow concurrent reads and writes
+PRAGMA busy_timeout=5000;          -- Retry lock contention for up to 5 seconds
+PRAGMA foreign_keys=ON;            -- Enforce memory_edges referential integrity
+PRAGMA synchronous=NORMAL;         -- Sufficient durability in WAL mode
 ```
 
-> **設計根拠**: 複数のエージェント（Claude Code + Gemini CLI 等）が同一 SQLite ファイルに
-> 同時接続する運用が想定される。デフォルトの rollback journal モードでは `SQLITE_BUSY` エラーが
-> 頻発するため、WAL モードへの切り替えは事実上必須。
-> 
-> **運用上の注意 (WAL 補助ファイル)**: WAL モードでは `memories.db-wal` と `memories.db-shm` が併せて生成される。
-> 初期化ログや README では、この補助ファイルの存在と同一ディレクトリへの書き込み権限が必要であることを明示する。
-> 
-> **注意 (ファイルシステム制約)**: SQLite の WAL モードは同一マシン上のアクセスには対応しますが、NFS や CIFS などのネットワークファイルシステム上では正しく動作しません。
-> 
-> **保守運用**: 長時間運用で WAL が肥大化した場合に備え、Lifecycle Manager などのイベント駆動ジョブにて定期的に `PRAGMA wal_checkpoint(PASSIVE)` を実行する。ただし PASSIVE は非ブロッキングにチェックポイント処理を試行するものの即時の WAL ファイル縮小（truncation）を保証しない。
-> **WAL肥大化の自動フェイルセーフ**: `PRAGMA wal_checkpoint(PASSIVE)` が継続的に失敗し、かつ WAL ファイルの物理サイズが閾値を超過した場合は、システムのIOパフォーマンス低下を防ぐため、警告ログ（`WARNING` または `ERROR` レベル）を出力した上で、**システムが自動的に**ロック競合のリスクを承知で `PRAGMA wal_checkpoint(TRUNCATE)` を試行する（または次回の安全な起動時まで待機する）自動リカバリ機構を実装すること。
-> 判定ロジックは該当ジョブのステータス保持箇所に追加し、テスト用に環境変数やアプリケーションの Settings オブジェクトから以下のパラメータ（設定キーとデフォルト値）を注入・参照できるように構成すること。これらのパラメータは Lifecycle Manager ジョブのステータスおよび判定ロジックにて利用され、テスト時にも書き換え可能でなければならない:
-> - `WAL_TRUNCATE_SIZE_BYTES` (デフォルト: 104857600 バイト / 100MB): 自動 TRUNCATE をトリガーする WAL ファイルの最大サイズ閾値
-> - `WAL_PASSIVE_FAIL_CONSECUTIVE_THRESHOLD` (デフォルト: 3): 連続して PASSIVE チェックポイントに失敗した回数の閾値
-> - `WAL_PASSIVE_FAIL_WINDOW_SECONDS` (デフォルト: 600 秒 / 10分): 失敗回数をカウントする時間枠（スライディングウィンドウの秒数）
-> - `WAL_PASSIVE_FAIL_WINDOW_COUNT_THRESHOLD` (デフォルト: 5): 指定時間枠内（例: 10分間）でのチェックポイント失敗回数の閾値
-> 
-> **セキュリティ制約 (パーミッション)**: 記憶データ（会話ログ等）を含むため、DB ファイル（`~/.context-store/memories.db`）の作成時にパーミッションを `0600`（所有者のみ読み書き可）に設定することを必須とします。
+> **Rationale:** Multiple agents (e.g. Claude Code and Gemini CLI) may connect
+> to the same SQLite file. Default rollback-journal mode frequently causes
+> SQLITE_BUSY, so WAL is effectively mandatory.
+>
+> **WAL auxiliary files:** WAL creates memories.db-wal and memories.db-shm.
+> Explain their presence and required write access to the same directory in
+> initialization logs and user documentation.
+>
+> **Filesystem constraint:** SQLite WAL supports same-machine access, not
+> network filesystems such as NFS or CIFS.
+>
+> **Maintenance:** Run PRAGMA wal_checkpoint(PASSIVE) periodically in
+> event-driven jobs such as Lifecycle Manager to handle WAL growth. PASSIVE
+> attempts nonblocking checkpointing, but does not guarantee immediate
+> truncation.
+>
+> **Automatic WAL-growth fail-safe:** If PASSIVE repeatedly fails and WAL
+> physical size exceeds the threshold, log WARNING or ERROR and automatically
+> attempt PRAGMA wal_checkpoint(TRUNCATE), accepting lock-contention risk, or
+> defer to the next safe startup. Add decision logic to the job status holder;
+> inject these settings through environment variables or Settings and allow
+> test overrides:
+>
+> - `WAL_TRUNCATE_SIZE_BYTES` (104857600 bytes / 100 MB): WAL size threshold.
+> - `WAL_PASSIVE_FAIL_CONSECUTIVE_THRESHOLD` (3): consecutive PASSIVE failures.
+> - `WAL_PASSIVE_FAIL_WINDOW_SECONDS` (600 seconds / 10 minutes): sliding
+>   failure-count window.
+> - `WAL_PASSIVE_FAIL_WINDOW_COUNT_THRESHOLD` (5): failure count in that window.
+>
+> **Security:** Set database-file permissions to 0600 (owner read/write only)
+> on creation (e.g. ~/.context-store/memories.db), because it holds memory
+> data including conversation logs.
 
-#### SQLiteGraphAdapter のスキーマ
+<a id="sqlitegraphadapter-のスキーマ"></a>
+
+#### SQLiteGraphAdapter schema
 
 ```sql
--- 実際の設定は src/context_store/storage/migrations/sqlite/*.sql を参照
+-- Actual schema: src/context_store/storage/migrations/sqlite/*.sql
 CREATE TABLE IF NOT EXISTS memory_edges (
     from_id TEXT NOT NULL,
     to_id TEXT NOT NULL,
@@ -1105,7 +1142,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_from ON memory_edges(from_id);
 CREATE INDEX IF NOT EXISTS idx_edges_to ON memory_edges(to_id);
 ```
 
-トラバーサルは再帰的 CTE で実装（外部グラフ DB 不要）:
+Implement traversal using a recursive CTE (no external graph DB):
 
 ```sql
 WITH RECURSIVE graph AS (
@@ -1114,143 +1151,214 @@ WITH RECURSIVE graph AS (
     UNION ALL
     SELECT e.to_id, e.edge_type, g.depth + 1
     FROM graph g JOIN memory_edges e ON g.to_id = e.from_id
-    WHERE g.depth < ?  -- デフォルト: 2, ハードリミット: 5
+    WHERE g.depth < ?  -- Default: 2, hard limit: 5
 )
 SELECT DISTINCT to_id, edge_type, depth FROM graph;
 ```
 
-設定ローダー（`config.py` 等の環境変数を読み込むモジュール）によって、環境変数 `GRAPH_MAX_LOGICAL_DEPTH` は `graph_max_logical_depth` に、`GRAPH_MAX_PHYSICAL_HOPS` は `graph_max_physical_hops` にマッピングされます。これらのロールとデフォルト値は以下の通りです。
+The configuration loader (config.py, etc.) maps GRAPH_MAX_LOGICAL_DEPTH to
+graph_max_logical_depth and GRAPH_MAX_PHYSICAL_HOPS to graph_max_physical_hops.
 
-| パラメータ | デフォルト値 | 役割・説明 |
-|---|---|---|
-| `max_depth` | 2 | クライアントからの要求によるトラバーサルの深さのデフォルト値。 |
-| `graph_max_logical_depth` | 5 | クライアントが指定できる最大論理深さ（クライアント向けの制限。これを超える値は強制的に制限される）。 |
-| `graph_max_physical_hops` | 50 | 透過的・SUPERSEDES解決時の無限ループを防止するための内部的な最大物理ホップ数制限。 |
+| Parameter | Default | Role |
+| --- | --- | --- |
+| `max_depth` | 2 | Default client-requested traversal depth |
+| `graph_max_logical_depth` | 5 | Maximum client-visible logical depth; clamp larger values |
+| `graph_max_physical_hops` | 50 | Internal maximum physical hops to prevent infinite loops during transparent SUPERSEDES resolution |
 
-> **特記事項 (`SUPERSEDES` チェーンの解決)**:
-> Deduplicator による Append-only 置換で形成される `SUPERSEDES` エッジは新旧情報の論理的な同一性を示すため、この種のトラバーサルは論理的な「深さ」とみなさないこと。再帰的CTEやトラバーサルロジック内において、`SUPERSEDES` を辿る操作は `depth` のカウントを加算させない（透過的に最新ノードへ解決する）よう実装し、更新頻度の高いノードがハードリミットにより最新版へ到達できなくなる問題を回避する。
-> ※ この透過解決を実装する際は、サイクル（閉路）発生時の無限ループ再帰を防止するため、訪問済みノードセット（`visited_supersedes_ids`）を保持して再訪時は打ち切るか、または物理的な最大ホップ数（例: 最大50ホップ。`graph_max_physical_hops`）のサブ上限を設ける設計を必須とする。また、制限に到達した場合はサイレントフェイルとせず、Pythonの `logging` モジュールを使用して明確な警告ログ（例: `logging.warning(f"Physical hops limit ({Settings.graph_max_physical_hops}) reached while resolving SUPERSEDES chain for node {node_id}. Returning last reachable node (may not be the latest active version).")`）を出力すること。Phase 5 / Phase 9 のテスト要件として以下の3ケースを必ず含めること: (1) Long SUPERSEDES chain: 同じメモリへの10回のSUPERSEDESチェーンを作成し、depth=2のトラバーサルが常に最新のActiveノードに到達することを検証、(2) Mixed-traversal: SUPERSEDESとSEMANTICALLY_RELATED等の他のエッジを混在させ、論理深さがSUPERSEDES以外のエッジでのみカウントされることを検証、(3) Hard-limit validation: SUPERSEDESを除外した論理深さが設定した論理ハードリミット（`graph_max_logical_depth`）を超えないこと、かつ物理深さのリミット（`graph_max_physical_hops`）により無限ループを防止し、警告ログが出力されることを検証。
+> **Resolving SUPERSEDES chains:** Edges formed by append-only replacement
+> represent logical identity of old and new information. Do not count
+> SUPERSEDES traversal toward logical depth. Resolve transparently to the latest
+> node in recursive CTE/traversal logic so frequently updated nodes do not
+> exhaust the logical hard limit.
+>
+> Prevent cycles using visited_supersedes_ids (stop on revisit), or a physical
+> hop sublimit such as 50 (graph_max_physical_hops). Do not silently fail at
+> the limit; issue a warning via Python logging, for example:
+> `logging.warning(f"Physical hops limit ({Settings.graph_max_physical_hops}) reached while resolving SUPERSEDES chain for node {node_id}. Returning last reachable node (may not be the latest active version).")`.
+> Include these three Phase 5 / Phase 9 test cases:
+>
+> 1. Long SUPERSEDES chain: create 10 replacements of the same memory; verify
+>    depth=2 traversal always reaches the latest Active node.
+> 2. Mixed traversal: mix SUPERSEDES and other edges such as
+>    SEMANTICALLY_RELATED; count logical depth only on other edges.
+> 3. Hard-limit validation: logical depth excluding SUPERSEDES never exceeds
+>    graph_max_logical_depth; graph_max_physical_hops prevents infinite loops
+>    and a warning is emitted.
 
-> **サーキットブレーカー（CPU時間枯渇対策）**:
-> 密なグラフにおける再帰的CTEの実行は、物理ホップ数の制限（`graph_max_physical_hops`）を満たしていても計算量が爆発し、CPU時間を枯渇させるリスクがあります。このため、SQLiteGraphAdapter におけるトラバーサルクエリ実行時には、明示的なクエリタイムアウトを導入してください。タイムアウト値は環境変数または設定ファイルから取得可能な `GRAPH_TRAVERSAL_TIMEOUT_SECONDS`（例: 1〜2秒）を使用します。
-> 
-> **注意**: `aiosqlite` を用いた場合、`asyncio.wait_for` によるタイムアウトでは Python 側のコルーチンがキャンセルされるだけで、バックグラウンドの SQLite スレッドでの CPU 消費は継続してしまいます。これを防ぐため、必ず `sqlite3.Connection.interrupt()` （プログレスハンドラ等を用いた経過時間の監視、または別タスクからの遅延呼び出し）を用いて SQLite 内部の実行を強制終了させる機構を実装してください。
-> **【重要な副作用と実装要件（安全な SQLite Interrupt コンテキストマネージャ）】**: 非同期タスクから単純に `interrupt()` を呼び出すと、クエリ完了後のアイドル状態のコネクションに割り込みフラグが残り、**プール内の後続の無関係なクエリが `OperationalError: interrupted` でクラッシュする**という深刻な副作用があります。
-> これを防ぐため、共通基盤として非同期コンテキストマネージャ（例: `SafeSqliteInterruptCtx`）を実装してください。このコンテキストマネージャは、「クエリが確実に実行中である期間」のみ割り込みフラグを有効化し、クエリ終了後やプール返却時には絶対に割り込みが波及しないよう厳密な状態管理を行わなければなりません。
-> **実装における原子性要件**: タイマータスク内でのフラグチェックと `interrupt()` 呼び出しの間に `await` を挟んではなりません。asyncio は協調的マルチタスクであるため、`await` による制御の譲渡により、コンテキストマネージャの `__aexit__` がフラグを `False` に設定する隙が生まれます。
-> 実装パターン例:
-> 1. **単一ステップ実装**: フラグチェックと `interrupt()` を同期的に実行（`await` なし）
-> 2. **asyncio.Lock ベース**: ロックを保持したままチェック→呼び出しを実行
-> 3. **Task.cancel() ベース**: タイマーを `asyncio.Task` として管理し、コンテキスト終了時に `task.cancel()` で先制的にキャンセル
-> タイムアウト発生時は例外として処理を中断するのではなく、到達済みの部分グラフを返すか、安全に空結果を返す Graceful Degradation を行うサーキットブレーカー機構の実装を必須とします。タイムアウト発生時は警告ログも出力してください。
-> Neo4jGraphAdapter においても、同様に `GRAPH_TRAVERSAL_TIMEOUT_SECONDS` を利用し、トランザクションのタイムアウト（例: `tx.run(..., timeout=GRAPH_TRAVERSAL_TIMEOUT_SECONDS)`）を設定して、同様の Graceful Degradation を行ってください。
+> **Circuit breaker (CPU exhaustion):** Dense recursive CTE traversal can
+> explode in complexity despite physical hop limits. Require explicit query
+> timeout in SQLiteGraphAdapter via GRAPH_TRAVERSAL_TIMEOUT_SECONDS
+> (e.g. 1–2 seconds), configurable through environment or configuration.
+>
+> With aiosqlite, asyncio.wait_for cancels only the Python coroutine, while the
+> SQLite background thread may continue consuming CPU. Require
+> sqlite3.Connection.interrupt() (elapsed-time progress handler or delayed
+> call from another task) to terminate SQLite execution.
+>
+> **Safe SQLite interrupt context manager:** Calling interrupt() from an
+> asynchronous task after query completion can leave an interrupt flag on an
+> idle connection and crash an unrelated pooled query with
+> OperationalError: interrupted. Use a shared asynchronous context manager
+> such as SafeSqliteInterruptCtx, enabling interruption only during actual
+> query execution, never after completion or return to pool.
+>
+> **Atomicity:** No await between the timer's flag check and interrupt()
+> invocation; yielding could allow __aexit__ to set the flag False. Example
+> patterns:
+>
+> 1. Single synchronous step: check flag and interrupt without await.
+> 2. asyncio.Lock: hold lock across check and invocation.
+> 3. Task.cancel(): manage timer as asyncio.Task; cancel proactively at
+>    context exit.
+>
+> On timeout, require graceful degradation via a circuit breaker: return
+> the reached partial graph or a safe empty result rather than aborting with
+> an exception; emit a warning. Neo4jGraphAdapter must also use
+> GRAPH_TRAVERSAL_TIMEOUT_SECONDS for transaction timeout (e.g.
+> tx.run(..., timeout=GRAPH_TRAVERSAL_TIMEOUT_SECONDS)) and equivalent
+> degradation. Remote strict failure semantics and log rules are defined in
+> the dedicated remote contract.
 
-**SQLite のバックプレッシャー制御:**
-aiosqlite を用いた非同期実行において、FastMCP 側で大量の並行リクエストが発生した場合、スレッド枯渇やメモリ上のタスク滞留を防ぐため、以下のバックプレッシャー機構を実装すること：
+**SQLite backpressure:**
+For concurrent FastMCP requests using aiosqlite, prevent thread exhaustion
+and accumulation of in-memory tasks:
 
-1.  **同時接続制限**: `SQLiteStorageAdapter` 初期化時に `asyncio.Semaphore(sqlite_max_concurrent_connections)` を設定し、セマフォ (`self._semaphore`) は並行 DB 操作のために `asyncio.wait_for` と `try/finally` を使用し て取得・解放する。
-2.  **待ち行列数制限 (Bounded Queueing)**: 待機リクエスト数を制限する機構を実装する。キュー・ワーカーパターン (例: `request_queue` と `maxsize=sqlite_max_queued_requests`) や明示的なカウンタ (例: `SQLiteStorageAdapter._waiting_count` と `_waiting_lock`) のいずれかを使用し、`asyncio.Semaphore` の内部状態への依存を避けること。制限を超過した場合は即座に `StorageError(code="STORAGE_BUSY", recoverable=True)` を送出してフェイルファストさせること。
-3.  **取得タイムアウトと確実な解放**:  
-    - すべての DB 操作を `asyncio.wait_for(self._semaphore.acquire(), timeout=Settings.sqlite_acquire_timeout)` でラップすること。
-    - セマフォの確実な解放を保証するため、`try/finally` ブロックまたは `async with` コンテキストマネージャを必ず使用すること。
-    - セマフォ取得時の `TimeoutError` および、DB 操作中に発生したロック関連の `aiosqlite.OperationalError` (捕捉対象: `"database is locked"`, `"locked"`, `"busy"` を含むメッセージ、およびエラーコード `SQLITE_BUSY` (5), `SQLITE_LOCKED` (6), `SQLITE_BUSY_SNAPSHOT` (517)) は、一律で `StorageError(code="STORAGE_BUSY", recoverable=True)` に変換して送出し、MCP クライアントにリトライを促すこと。ロック無関係のエラーは再スローすること。
+1. **Connection limit:** Initialize SQLiteStorageAdapter with
+   asyncio.Semaphore(sqlite_max_concurrent_connections). Acquire/release
+   self._semaphore for concurrent DB operations using asyncio.wait_for and
+   try/finally.
+2. **Bounded queue:** Limit waiting requests with a bounded queue/worker
+   (e.g. request_queue with maxsize=sqlite_max_queued_requests) or explicit
+   counters (e.g. SQLiteStorageAdapter._waiting_count and _waiting_lock).
+   Do not rely on internal asyncio.Semaphore state. Exceeding the limit
+   immediately raises StorageError(code="STORAGE_BUSY", recoverable=True).
+3. **Acquire timeout and guaranteed release:**
+   - Wrap all operations with
+     `asyncio.wait_for(self._semaphore.acquire(), timeout=Settings.sqlite_acquire_timeout)`.
+   - Require try/finally or an async with context manager to release the semaphore.
+   - Convert acquisition TimeoutError and lock-related aiosqlite.OperationalError
+     during DB operations (messages containing "database is locked", "locked",
+     "busy", or codes SQLITE_BUSY (5), SQLITE_LOCKED (6), SQLITE_BUSY_SNAPSHOT
+     (517)) to StorageError(code="STORAGE_BUSY", recoverable=True) to prompt
+     client retry. Reraise unrelated errors.
 
-これにより、イベントループ内での無制限なコルーチン滞留を防止し、システム全体の応答性を維持する。実装には上記のように `request_queue` や `self._waiting_count` といった標準的なパブリック API のみを用いること。
+This bounds waiting coroutines and preserves responsiveness. Use standard
+public APIs and explicit queue/counter state as described above.
 
-**性能検証要件:**
+**Performance verification requirements:**
 
-- `memory_edges` に 10,000 件の現実的なエッジを投入した fixture を用意する
-- depth=2 と depth=5 の再帰的 CTE トラバーサルについて、レイテンシとメモリ使用量を測定する
-- from_id を複数パターン切り替えて tail percentile を取得する
-- 結果は benchmark artifact として保存し、性能回帰の確認に使う
+- Prepare a fixture with 10,000 realistic memory_edges.
+- Measure latency and memory usage of recursive CTE traversal at depth=2 and depth=5.
+- Vary from_id to obtain tail percentiles.
+- Preserve results as benchmark artifacts for regression checks.
 
-### 8.5 マイグレーションシステム
+<a id="85-マイグレーションシステム"></a>
 
-SQLファイルベースの軽量なマイグレーションシステムを備え、スキーマ変更を自動的に適用する。
+### 8.5 Migration system
 
-- **MigrationRunner**: SQLite および PostgreSQL の両方に対応した非同期実行コア。
-- **格納場所**: `src/context_store/storage/migrations/{sqlite,postgres}/*.sql`
-- **バージョン管理**: `schema_migrations` テーブルに適用済みのバージョン（SQLファイル名）を記録。
-- **ベースライン検知**: マイグレーション導入前の既存データベースを検知し、初期マイグレーションをスキップして現状を「適用済み」として記録する。
-- **原子性の保証**: スキーマ変更とバージョン記録を同一トランザクション内（SQLite/PostgreSQL）で実行し、不整合を防止。
-- **Supabase の例外**: `STORAGE_BACKEND=supabase` の場合、内蔵のランナーは使用せず、Supabase CLI を用いて `supabase/migrations/` 配下の SQL ファイルでスキーマがデプロイ・管理されます。
+A lightweight SQL-file migration system automatically applies schema changes.
 
-### 8.6 ストレージ選択ロジック
+- **MigrationRunner:** Async execution core for both SQLite and PostgreSQL.
+- **Location:** `src/context_store/storage/migrations/{sqlite,postgres}/*.sql`.
+- **Versioning:** Record applied versions (SQL filenames) in schema_migrations.
+- **Baseline detection:** Detect databases predating migrations; skip the initial
+  migration and record existing state as applied.
+- **Atomicity:** Perform schema changes and version recording in the same
+  SQLite/PostgreSQL transaction to prevent inconsistency.
+- **Supabase exception:** STORAGE_BACKEND=supabase does not use the internal
+  runner; deploy/manage SQL files in supabase/migrations/ with Supabase CLI.
 
-`config.py` の `STORAGE_BACKEND` / `CACHE_BACKEND` / `GRAPH_SYNC_MODE` に応じて、
-ファクトリ関数が適切なアダプターインスタンスを返す:
+<a id="86-ストレージ選択ロジック"></a>
 
-| 設定値 | StorageAdapter | GraphAdapter | CacheAdapter |
-|---|---|---|---|
-| `sqlite` (デフォルト) | SQLiteStorageAdapter | `GRAPH_ENABLED=true` の場合 SQLiteGraphAdapter | `CACHE_BACKEND` に応じて InMemoryCacheAdapter または RedisCacheAdapter |
-| `postgres` | PostgresStorageAdapter | `GRAPH_ENABLED=true` の場合 Neo4jGraphAdapter* | `CACHE_BACKEND` に応じて InMemoryCacheAdapter または RedisCacheAdapter |
-| `supabase` | SupabaseStorageAdapter | `graph_sync_mode=async_outbox` かつ `GRAPH_ENABLED=true` の場合 Neo4jGraphAdapter*。それ以外は非対応・バリデーションエラー | `CACHE_BACKEND` に応じて InMemoryCacheAdapter または RedisCacheAdapter |
+### 8.6 Storage selection
 
-\* `GRAPH_ENABLED=false` の場合は GraphAdapter を None にする。Redis は `CACHE_BACKEND=redis` のときのみ使用し、接続失敗時の暗黙フォールバックは行わない。
-\* `supabase` バックエンドは `graph_sync_mode=async_outbox` の場合のみグラフ機能（Neo4j Aura への非同期同期）をサポートします（同期の `sync` モードは Neo4j Bolt を HTTPS 経由でカプセル化できないため非対応）。
+Factory functions return adapter instances according to STORAGE_BACKEND,
+CACHE_BACKEND and GRAPH_SYNC_MODE in config.py.
 
-> **注意**: `sqlite` モードでも `GRAPH_ENABLED=false` の場合は GraphAdapter を None にする。`GRAPH_ENABLED=true` の場合のみ SQLiteGraphAdapter を使用する。
+| Setting | StorageAdapter | GraphAdapter | CacheAdapter |
+| --- | --- | --- | --- |
+| sqlite (default) | SQLiteStorageAdapter | SQLiteGraphAdapter if GRAPH_ENABLED=true | InMemoryCacheAdapter or RedisCacheAdapter according to CACHE_BACKEND |
+| postgres | PostgresStorageAdapter | Neo4jGraphAdapter if GRAPH_ENABLED=true* | InMemoryCacheAdapter or RedisCacheAdapter according to CACHE_BACKEND |
+| supabase | SupabaseStorageAdapter | Neo4jGraphAdapter only if graph_sync_mode=async_outbox and GRAPH_ENABLED=true*; otherwise graph configuration unsupported/validation error | InMemoryCacheAdapter or RedisCacheAdapter according to CACHE_BACKEND |
+
+\* GRAPH_ENABLED=false selects no GraphAdapter. Use Redis only when
+CACHE_BACKEND=redis; no implicit fallback on connection failure.
+Supabase supports graph only with async_outbox (asynchronous Neo4j Aura sync);
+sync is unsupported because Neo4j Bolt cannot be encapsulated through HTTPS
+in this configuration. SQLite also selects no GraphAdapter unless GRAPH_ENABLED=true.
 
 ---
 
-### 8.7 Supabase Storage Adapter 設計
+<a id="87-supabase-storage-adapter-設計"></a>
 
-`STORAGE_BACKEND=supabase` は、Supabase Data API (PostgREST) を HTTPS (port 443) 経由で利用するストレージアダプタである。Prisma Accelerate ベースの旧実装 (`storage-backend=prisma`) からの置き換えとして設計された。
+### 8.7 Supabase Storage Adapter design
 
-**コンポーネント構成:**
+STORAGE_BACKEND=supabase uses Supabase Data API (PostgREST) over HTTPS port
+443, replacing the former Prisma Accelerate implementation (storage-backend=prisma).
+
+**Components:**
 
 ```text
 Application (Python 3.12+)
   └── SupabaseStorageAdapter (storage/supabase.py)
         |   - supabase-py v2.4+ AsyncClient
-        |   - postgres_helpers 再利用
+        |   - Reuse postgres_helpers
         | HTTPS (port 443)
         v
 Supabase Project (managed PostgreSQL)
   +-- PostgREST (/rest/v1/memories, /rest/v1/rpc/*)
   +-- PostgreSQL + pgvector + pg_trgm
-  +-- memories テーブル (vector(768))
+  +-- memories table (vector(768))
 ```
 
-**主要設計判断:**
+**Design decisions:**
 
-| 決定 | 採用案 | 根拠 |
-|---|---|---|
-| クライアント初期化 | `classmethod .create(settings)` | Prisma 実装と一貫、factory が同期コードのまま |
-| ベクトル検索 | Postgres RPC `vector_search` | PostgREST 経由で pgvector `<=>` 演算子を利用 |
-| 起動時検証 | 薄い probe (初回呼出時に検知) | Supabase CLI で事前適用が前提 |
-| アトミック increment | RPC `increment_memory_access_count` | HTTP RMW 競合の根本回避 |
-| 入力順保持 | `dict[uuid -> Memory]` + 入力順走査 | Prisma 実装踏襲 |
+| Decision | Approach | Rationale |
+| --- | --- | --- |
+| Client initialization | classmethod .create(settings) | Consistent with Prisma; factory remains synchronous |
+| Vector search | Postgres RPC vector_search | pgvector <=> via PostgREST |
+| Startup validation | Thin probe (detect on first call) | Assumes prior Supabase CLI deployment |
+| Atomic increment | RPC increment_memory_access_count | Avoid HTTP read-modify-write races |
+| Preserve input order | dict[uuid -> Memory] and iterate in input order | Follow Prisma implementation |
 
-**SQL 設計の要点:**
+**SQL design:**
 
-- `supabase/migrations/` でスキーマ管理 (Supabase CLI 規約 `YYYYMMDDHHMMSS_<description>.sql`)。
-- `memories` テーブル: `vector(768)`, HNSW インデックス (`idx_memories_embedding_hnsw`), pg_trgm FTS。
-- RPC `vector_search`: `1 - (m.embedding <=> query_embedding)` でコサイン類似度。`LANGUAGE sql STABLE`, `SECURITY INVOKER`, `SET search_path = public`。
-- RPC `list_projects`: サーバサイド DISTINCT (PostgREST 単独では表現不可)。
-- RPC `increment_memory_access_count`: PL/pgSQL でアトミック increment + 時刻更新。
-- RPC `get_embedding_dimension`: 既存 embedding がない場合にスキーマ上の vector 次元を取得。
+- Manage schemas in supabase/migrations/ (Supabase CLI naming
+  YYYYMMDDHHMMSS_<description>.sql).
+- memories table: vector(768), HNSW index idx_memories_embedding_hnsw,
+  pg_trgm FTS.
+- RPC vector_search: cosine similarity with 1 - (m.embedding <=> query_embedding);
+  LANGUAGE sql STABLE, SECURITY INVOKER, SET search_path = public.
+- RPC list_projects: server-side DISTINCT (not expressible with PostgREST alone).
+- RPC increment_memory_access_count: PL/pgSQL atomic increment and timestamp update.
+- RPC get_embedding_dimension: schema vector dimension when no stored embeddings exist.
 
-**エラーマッピング:**
+**Error mapping:**
 
-| 条件 | StorageError コード | recoverable |
-|---|---|---|
-| PostgreSQL unique_violation (23505) | `DUPLICATE_CONTENT` | false |
-| 不正入力 (22P02, 22023) | `INVALID_INPUT` | false |
-| リソース未検出 (PGRST116) | `NOT_FOUND` | false |
-| タイムアウト・504・503・ConnectionError | `STORAGE_TIMEOUT` | true |
-| 413 Payload Too Large | `STORAGE_PAYLOAD_TOO_LARGE` | false (入力分割が必要) |
+| Condition | StorageError code | recoverable |
+| --- | --- | --- |
+| PostgreSQL unique_violation (23505) | DUPLICATE_CONTENT | false |
+| Invalid input (22P02, 22023) | INVALID_INPUT | false |
+| Missing resource (PGRST116) | NOT_FOUND | false |
+| Timeout, 504, 503, ConnectionError | STORAGE_TIMEOUT | true |
+| 413 Payload Too Large | STORAGE_PAYLOAD_TOO_LARGE | false (split input) |
 
-**実装上の重要な注意点:**
+**Implementation requirements:**
 
-1. **UPDATE 列ホワイトリスト**: Prisma 実装と同じ許可セット。`content` 更新時は `content_hash` を再計算。
-2. **カーソルページング**: `or_` で `(created_at, id)` 複合比較。日時は `isoformat(timespec=microseconds)` の完全表現が必要。
-3. **`archived` セマンティクス**: `None=active only`, `True=archived only`, `False=両方`。
-4. **`top_k` clamp**: `SUPABASE_MAX_TOP_K=200` で頭打ち。
-5. **`keyword_search` ワイルドカード**: `%`/`_` を意図的にエスケープしない (Prisma 互換)。サニタイズは呼出側の責務。
-6. **`count_by_filter`**: `head=True` で行データを返さず count のみ取得。
-7. **機密情報保護**: `SUPABASE_KEY` を例外メッセージ・ログ・スタックトレースに含めない。
-8. **次元検証**: `create()` で DB 実次元と `settings.embedding_dimension` を照合。不一致なら `StorageError(code=INVALID_STATE, recoverable=False)` で fail-fast。
+1. UPDATE column allow-list: same allowed set as Prisma; recalculate
+   content_hash when content changes.
+2. Cursor pagination: use or_ for composite (created_at, id) comparison;
+   require full datetime representation isoformat(timespec=microseconds).
+3. archived semantics: None=active only, True=archived only, False=both.
+4. top_k clamp: SUPABASE_MAX_TOP_K=200.
+5. keyword_search wildcards: intentionally do not escape % or _ for Prisma
+   compatibility; sanitization is the caller's responsibility.
+6. count_by_filter: head=True returns count only, not row data.
+7. Secret protection: never include SUPABASE_KEY in exception messages,
+   logs or stack traces.
+8. Dimension validation: create() checks DB dimension against
+   settings.embedding_dimension; fail fast with
+   StorageError(code=INVALID_STATE, recoverable=False) on mismatch.
 
 ## 9. Embedding Provider
 
@@ -1264,62 +1372,81 @@ class EmbeddingProvider(Protocol):
     def dimension(self) -> int: ...
 ```
 
-**レートリミット対策:**
-`memory_save_url` 等で巨大なMarkdown文書を取り込み、多数のチャンクに分割して `embed_batch` に渡した場合、OpenAI等の外部APIのレートリミット（TPM/RPM）やペイロードサイズ上限に抵触する可能性があります。
-`EmbeddingProvider` の実装（特に外部通信を伴う `openai.py`、`litellm.py`、`custom_api.py`）においては、内部で固定サイズ（例: 100件ごと）のバッチページネーション処理を行い、透過的に複数回のリクエストへ分割するロジックを実装してください。この際、**`embed_batch` が返すベクトルの順序は、入力された `texts` の順序と完全に一致すること**を厳密に保証する必要があります。具体的には、入力時に各テキストへ元のインデックスを付与して追跡状態を維持し、分割リクエスト完了後に元のインデックス順に再構築（ソート）してから返すように実装してください。さらに `tenacity` ライブラリ等を用いて Exponential Backoff にジッター (Jitter) を加えたリトライ機構を組み込むことが必須です。具体的な制約として、最大試行回数（`stop_after_attempt` 等）または最大経過時間（`stop_after_delay` 等）を明示し、リトライ対象とする例外（HTTP 429 Rate Limit、ネットワークタイムアウト、5xx系のサーバーサイドエラー等）を厳密に列挙指定してください。また、リトライが発生した場合でも前述のインデックス追跡が失われず、最終的な順序が常に保持されることを確保してください。
+**Rate-limit handling:**
+Large Markdown documents ingested via memory_save_url and split into many
+chunks for embed_batch may hit external API TPM/RPM limits or payload size
+limits (e.g. OpenAI). Provider implementations, particularly openai.py,
+litellm.py and custom_api.py, must paginate internally using fixed-size
+batches (e.g. 100 items) and transparently split requests. Returned vectors
+must exactly match input texts order: attach original indexes, preserve
+tracking, then reconstruct/sort by index after all requests finish. Require
+exponential backoff with jitter (e.g. tenacity), an explicit maximum attempt
+count (stop_after_attempt) or elapsed time (stop_after_delay), and explicitly
+enumerated retryable exceptions (HTTP 429, network timeouts, 5xx server
+errors, etc.). Retrying must not lose index tracking or change final ordering.
 
-#### ベクトル次元数の整合性チェック（フェイルファスト）
+<a id="ベクトル次元数の整合性チェックフェイルファスト"></a>
 
-Embedding Provider の切り替え（例: OpenAI 1536次元 → ローカルモデル 768次元）により
-ベクトル次元数が変更された場合、既存の DB スキーマとの不整合が発生する。
-これを防ぐため、Orchestrator 初期化時にフェイルファストチェックを行う:
+#### Vector dimension consistency check (fail fast)
+
+Changing embedding provider (e.g. OpenAI 1536 dimensions to local 768) may
+conflict with an existing DB schema. Check at Orchestrator initialization:
 
 ```python
 stored_dim = await storage.get_vector_dimension()
 current_dim = embedding_provider.dimension
 if stored_dim is not None and stored_dim != current_dim:
     raise ConfigurationError(
-        f"ベクトル次元数の不一致: DB={stored_dim}, Provider={current_dim}.\\n"
-        f"現行バージョンでは自動マイグレーションはサポートされていません。\\n"
-        f"以下のいずれかの方法でデッドロック状態を回避してください:\\n"
-        f"1. 環境変数 SQLITE_DB_PATH や Postgres の DB 名を変更して別環境として開始する\\n"
-        f"2. 既存データを退避する場合、付属の退避スクリプト (`python scripts/migrate_dimension.py`) を実行する\\n"
-        f"3. 全データを初期化する場合、DBファイルの手動削除（SQLite）やスキーマの再構築（PostgreSQL）を行う"
+        f"Vector dimension mismatch: DB={stored_dim}, Provider={current_dim}.\n"
+        f"Automatic migration is not supported.\n"
+        f"Choose one of these ways to resolve the mismatch:\n"
+        f"1. Change SQLITE_DB_PATH or the Postgres DB name to start separately.\n"
+        f"2. Preserve existing data using the migration procedure.\n"
+        f"3. Reset all data only after explicit approval and verified backup."
     )
 ```
 
-> **注意**: 既存ベクトルの自動マイグレーション（再埋め込み）は v2.1 ロードマップとして計画。
-> v2.0 では不一致検知時の安全な停止（フェイルファスト）のみを実装する。
+The example expresses the fail-fast design, not an exact error-message
+contract. Automatic re-embedding was originally planned for v2.1; the v2.0
+design implemented safe stopping on mismatch. For current manual migration
+and re-embedding procedures, follow [docs/migration.md](docs/migration.md).
+Never infer permission to delete an existing database from this check.
 
-### 9.2 実装一覧
+<a id="92-実装一覧"></a>
 
-| プロバイダー | クラス | 設定値 |
-|---|---|---|
-| OpenAI API | `OpenAIEmbeddingProvider` | `EMBEDDING_PROVIDER=openai` |
-| ローカルモデル | `LocalModelEmbeddingProvider` | `EMBEDDING_PROVIDER=local-model` |
-| LiteLLM Proxy | `LiteLLMEmbeddingProvider` | `EMBEDDING_PROVIDER=litellm` |
-| カスタム API | `CustomAPIEmbeddingProvider` | `EMBEDDING_PROVIDER=custom-api` |
+### 9.2 Implementations
 
-ローカルモデルは `sentence-transformers` を使用。推奨モデル: `cl-nagoya/ruri-v3-310m`（日本語特化, 768 次元）。
+| Provider | Class | Setting |
+| --- | --- | --- |
+| OpenAI API | OpenAIEmbeddingProvider | EMBEDDING_PROVIDER=openai |
+| Local model | LocalModelEmbeddingProvider | EMBEDDING_PROVIDER=local-model |
+| LiteLLM Proxy | LiteLLMEmbeddingProvider | EMBEDDING_PROVIDER=litellm |
+| Custom API | CustomAPIEmbeddingProvider | EMBEDDING_PROVIDER=custom-api |
+
+Local models use sentence-transformers. Recommended model:
+cl-nagoya/ruri-v3-310m (Japanese-oriented, 768 dimensions). Remote restricts
+embedding to an approved offline local model as specified in its contract.
 
 ---
 
-## 10. RL 拡張ポイント
+<a id="10-rl-拡張ポイント"></a>
 
-初期実装は行わない。Orchestrator に以下のフックインターフェースを配置し、
-NoOp 実装をデフォルトとして注入する。
+## 10. RL extension points
+
+Not implemented as learning functionality in the initial design. Provide the
+following Orchestrator hook interfaces with NoOp implementations by default.
 
 ```python
 class ActionLogger(Protocol):
-    """エージェントの行動ログを記録（将来の RL 学習データ源）"""
+    """Record agent actions (future RL training data)."""
     async def log_action(self, action: AgentAction) -> None: ...
 
 class RewardSignal(Protocol):
-    """報酬シグナルの収集"""
+    """Collect reward signals."""
     async def record_reward(self, memory_id: str, signal: float, context: dict) -> None: ...
 
 class PolicyHook(Protocol):
-    """検索戦略の決定に介入するフック（将来のプランナー用）"""
+    """Hook for retrieval-strategy decisions (future planner)."""
     async def adjust_strategy(self, query: str, base_strategy: SearchStrategy) -> SearchStrategy: ...
 ```
 

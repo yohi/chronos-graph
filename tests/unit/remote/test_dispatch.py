@@ -12,6 +12,7 @@ from mcp import types
 from mcp.server.auth.provider import AccessToken
 
 from context_store.config import Settings
+from context_store.ingestion.guard import ContentRejected
 from context_store.remote.dispatch import AuthorizationDenied, RemoteToolDispatcher, authorize
 from context_store.remote.limits import BusyError, WorkLimiter, WorkTimeoutError
 
@@ -214,6 +215,15 @@ async def test_internal_exception_returns_internal_error() -> None:
     dispatcher, _ = make_dispatcher(server)
     is_error, text = text_of(await dispatcher.handle(call("memory_search", {"query": "q"})))
     assert (is_error, text) == (True, "internal_error")
+
+
+@pytest.mark.asyncio
+async def test_guard_rejection_is_invalid_arguments_without_reason() -> None:
+    server = make_server()
+    server.memory_save.side_effect = ContentRejected("content contains personal information")
+    dispatcher, _ = make_dispatcher(server)
+    is_error, text = text_of(await dispatcher.handle(call("memory_save", {"content": "c"})))
+    assert (is_error, text) == (True, "invalid_arguments")
 
 
 @pytest.mark.asyncio

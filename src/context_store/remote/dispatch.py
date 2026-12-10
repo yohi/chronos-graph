@@ -16,6 +16,7 @@ from mcp.server.auth.provider import AccessToken
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from context_store.config import Settings
+from context_store.ingestion.guard import ContentRejected
 from context_store.remote.limits import BusyError, WorkLimiter, WorkTimeoutError
 from context_store.server import ChronosServer
 
@@ -134,5 +135,8 @@ class RemoteToolDispatcher:
             return "", "busy"
         except WorkTimeoutError:
             return "", "timeout"
+        except ContentRejected:
+            # Ingestion guard refused the content; the reason is never echoed.
+            return "", "invalid_arguments"
         except Exception:
             return "", "internal_error"

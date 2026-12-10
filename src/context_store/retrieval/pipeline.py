@@ -47,6 +47,10 @@ def _coerce_graph_score(raw_score: Any) -> float:
     return max(0.0, min(1.0, score))
 
 
+class SearchSourceError(RuntimeError):
+    """strict モードで検索ソース (vector/keyword/graph) が失敗したことを示す。"""
+
+
 class RetrievalPipeline:
     """検索パイプライン統合"""
 
@@ -122,6 +126,7 @@ class RetrievalPipeline:
         top_k: int = 10,
         max_tokens: int | None = None,
         strategy: SearchStrategy | None = None,
+        strict: bool = False,
     ) -> RetrievalResponse:
         """
         統合検索を実行
@@ -165,6 +170,7 @@ class RetrievalPipeline:
             query,
             top_k,
             strategy.vector_weight,
+            strict=strict,
             project=project,
         )
         keyword_task = self._safe_search(
@@ -172,6 +178,7 @@ class RetrievalPipeline:
             query,
             top_k,
             strategy.keyword_weight,
+            strict=strict,
             project=project,
         )
         vector_results, keyword_results = await asyncio.gather(vector_task, keyword_task)
@@ -191,6 +198,8 @@ class RetrievalPipeline:
                     graph_memories = await self._resolve_graph_nodes(graph_result.nodes)
             except Exception as exc:
                 logger.error("Graph traversal failed: %s", exc, exc_info=True)
+                if strict:
+                    raise SearchSourceError("graph") from exc
                 # グラフ検索失敗時は空リストのまま続行 (degraded behavior)
 
         logger.info(
@@ -276,6 +285,8 @@ class RetrievalPipeline:
         query: str,
         top_k: int,
         weight: float,
+        *,
+        strict: bool = False,
         **kwargs: Any,
     ) -> list[ScoredMemory]:
         """重みが 0 のソースをスキップし、例外を空リストに変換"""
@@ -294,6 +305,8 @@ class RetrievalPipeline:
                 e,
                 exc_info=True,
             )
+            if strict:
+                raise SearchSourceError(type(e).__name__) from e
             return []
 
     async def _resolve_graph_nodes(

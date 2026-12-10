@@ -260,7 +260,7 @@ class Settings(BaseSettings):
     remote_max_concurrent_requests: int = Field(default=8, ge=1)
     remote_request_timeout_seconds: float = Field(default=30, gt=0)
     remote_max_request_body_bytes: int = Field(default=262144, ge=1024)
-    remote_shutdown_grace_seconds: float = Field(default=35, gt=0)
+    remote_shutdown_grace_seconds: float = Field(default=50, gt=0)
     remote_model_revision: str = Field(default="", description="Expected embedding model revision")
 
     @field_validator("remote_allowed_hosts", "remote_allowed_origins", mode="before")

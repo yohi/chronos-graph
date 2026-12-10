@@ -55,7 +55,9 @@ class ChronosServer:
         での制限となり、システム全体の真の制限にはなりません。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: "Settings | None" = None) -> None:
+        self._injected_settings = settings
+        self._disposed: bool = False
         self._orchestrator: "Orchestrator | None" = None
         self._init_lock: asyncio.Lock = asyncio.Lock()
         self._initialized: bool = False
@@ -70,7 +72,7 @@ class ChronosServer:
         from context_store.config import get_settings
         from context_store.orchestrator import create_orchestrator
 
-        self._settings = get_settings()
+        self._settings = self._injected_settings or get_settings()
         self._orchestrator = await create_orchestrator(self._settings)
 
     async def startup(self) -> None:
@@ -106,6 +108,18 @@ class ChronosServer:
                 except Exception as e:
                     logger.error(f"Failed to start lifecycle manager: {e}")
                     raise
+
+    @property
+    def orchestrator(self) -> "Orchestrator | None":
+        """初期化済みの Orchestrator (未初期化なら None)。"""
+        return self._orchestrator
+
+    async def shutdown(self) -> None:
+        """Orchestrator を一度だけ破棄する (部分初期化後も安全、冪等)。"""
+        if self._disposed or self._orchestrator is None:
+            return
+        self._disposed = True
+        await self._orchestrator.dispose()
 
     async def initialize_for_test(self, orchestrator: Orchestrator) -> None:
         """テスト用に Orchestrator を直接注入して初期化する。
@@ -255,6 +269,7 @@ class ChronosServer:
         memory_type: str | None = None,
         top_k: int = 10,
         max_tokens: int | None = None,
+        strict: bool = False,
     ) -> str:
         """コンテキストを検索する。
 
@@ -264,6 +279,7 @@ class ChronosServer:
             memory_type: 記憶種別フィルタ("episodic", "semantic", "procedural")。
             top_k: 返す最大件数。
             max_tokens: 最大トークン数。
+            strict: True の場合、検索ソースの障害を例外として伝える (リモート用)。
 
         Returns:
             検索結果の JSON 文字列。
@@ -272,12 +288,15 @@ class ChronosServer:
         if self._orchestrator is None:
             raise RuntimeError("Orchestrator not initialized")
 
+        # strict はリモート専用。stdio の呼び出し形を変えないため True のときだけ渡す。
+        extra: dict[str, bool] = {"strict": True} if strict else {}
         result = await self._orchestrator.search(
             query,
             project=project,
             memory_type=memory_type,
             top_k=top_k,
             max_tokens=max_tokens,
+            **extra,
         )
         return json.dumps(result, default=str)
 

@@ -407,3 +407,73 @@ async def test_mcp_registers_core_tools():
     expected_resources = {"memory://stats", "memory://projects"}
     for er in expected_resources:
         assert er in resource_uris, f"Resource {er} not registered"
+
+
+# --- Issue #386: リモートランタイム向けの追加 API ---
+
+
+@pytest.mark.asyncio
+async def test_chronos_server_uses_injected_settings() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from context_store.config import Settings
+    from context_store.server import ChronosServer
+
+    settings = Settings(_env_file=None, openai_api_key="sk-test")  # type: ignore[call-arg]
+    orch = MagicMock()
+    orch.url_fetch_concurrency = 1
+    orch.start_lifecycle = AsyncMock()
+    with (
+        patch("context_store.orchestrator.create_orchestrator", AsyncMock(return_value=orch)) as co,
+        patch("context_store.config.get_settings") as gs,
+    ):
+        server = ChronosServer(settings=settings)
+        await server.startup()
+    co.assert_awaited_once_with(settings)
+    gs.assert_not_called()
+    assert server.orchestrator is orch
+
+
+@pytest.mark.asyncio
+async def test_chronos_server_shutdown_is_idempotent(chronos_server, mock_orchestrator) -> None:
+    await chronos_server.shutdown()
+    await chronos_server.shutdown()
+    mock_orchestrator.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_chronos_server_shutdown_after_partial_init() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from context_store.server import ChronosServer
+
+    orch = MagicMock()
+    orch.url_fetch_concurrency = 1
+    orch.start_lifecycle = AsyncMock(side_effect=RuntimeError("lifecycle"))
+    orch.dispose = AsyncMock()
+    with patch("context_store.orchestrator.create_orchestrator", AsyncMock(return_value=orch)):
+        server = ChronosServer(settings=MagicMock())
+        with pytest.raises(RuntimeError):
+            await server.startup()
+    await server.shutdown()
+    orch.dispose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_memory_search_passes_strict(chronos_server, mock_orchestrator) -> None:
+    mock_orchestrator.search.return_value = {"results": []}
+    await chronos_server.memory_search(query="q", project="p", strict=True)
+    assert mock_orchestrator.search.await_args.kwargs["strict"] is True
+
+
+@pytest.mark.asyncio
+async def test_memory_search_default_not_strict(chronos_server, mock_orchestrator) -> None:
+    mock_orchestrator.search.return_value = {"results": []}
+    await chronos_server.memory_search(query="q", project="p")
+    assert mock_orchestrator.search.await_args.kwargs.get("strict", False) is False
+
+
+def test_stdio_lifespan_unchanged() -> None:
+    from context_store.server import _server_lifespan, mcp
+
+    assert mcp.settings.lifespan is _server_lifespan

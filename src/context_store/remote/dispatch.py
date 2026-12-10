@@ -1,0 +1,138 @@
+"""Strict tool dispatch for the remote MCP server.
+
+The dispatcher replaces FastMCP's low-level ``CallToolRequest`` handler so that
+raw arguments are validated before anything can drop them, authorization is
+derived from the verified token, and clients only ever receive fixed error
+codes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Annotated, Literal
+
+from mcp import types
+from mcp.server.auth.provider import AccessToken
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from context_store.config import Settings
+from context_store.remote.limits import BusyError, WorkLimiter, WorkTimeoutError
+from context_store.server import ChronosServer
+
+ERROR_CODES = (
+    "unknown_tool",
+    "invalid_arguments",
+    "forbidden",
+    "project_not_authorized",
+    "busy",
+    "timeout",
+    "internal_error",
+)
+
+Tag = Annotated[str, StringConstraints(max_length=50, pattern=r"^[a-zA-Z0-9_-]+$")]
+
+
+class MemorySaveArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    content: str = Field(min_length=1)
+    source: Literal["conversation", "manual"] = "conversation"
+    project: str | None = None
+    tags: list[Tag] | None = None
+    importance: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class MemorySearchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    query: str = Field(min_length=1)
+    project: str | None = None
+    top_k: int = Field(default=10, ge=1, le=50)
+    max_tokens: int | None = Field(default=None, ge=1)
+
+
+ARG_MODELS: dict[str, type[MemorySaveArgs] | type[MemorySearchArgs]] = {
+    "memory_save": MemorySaveArgs,
+    "memory_search": MemorySearchArgs,
+}
+
+
+class AuthorizationDenied(Exception):
+    def __init__(self, code: Literal["forbidden", "project_not_authorized"]) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def authorize(tool: str, requested_project: str | None, token: AccessToken | None) -> str:
+    """Return the effective project for ``tool`` or raise ``AuthorizationDenied``."""
+    if token is None or tool not in token.scopes:
+        raise AuthorizationDenied("forbidden")
+    bound = (token.claims or {}).get("project")
+    if not isinstance(bound, str) or not bound:
+        raise AuthorizationDenied("forbidden")
+    if requested_project is not None and requested_project.strip() != bound:
+        raise AuthorizationDenied("project_not_authorized")
+    return bound
+
+
+def _result(text: str, is_error: bool) -> types.ServerResult:
+    return types.ServerResult(
+        types.CallToolResult(content=[types.TextContent(type="text", text=text)], isError=is_error)
+    )
+
+
+class RemoteToolDispatcher:
+    def __init__(
+        self,
+        server: ChronosServer,
+        limiter: WorkLimiter,
+        settings: Settings,
+        token_getter: Callable[[], AccessToken | None],
+    ) -> None:
+        self._server = server
+        self._limiter = limiter
+        self._timeout = settings.remote_request_timeout_seconds
+        self._token_getter = token_getter
+
+    async def handle(self, req: types.CallToolRequest) -> types.ServerResult:
+        payload, error = await self._dispatch(req.params.name, dict(req.params.arguments or {}))
+        return _result(error, True) if error is not None else _result(payload, False)
+
+    async def _dispatch(self, name: str, arguments: dict[str, object]) -> tuple[str, str | None]:
+        """Return ``(payload, None)`` on success or ``("", error_code)``."""
+        model = ARG_MODELS.get(name)
+        if model is None:
+            return "", "unknown_tool"
+        try:
+            args = model.model_validate(arguments)
+        except ValidationError:
+            return "", "invalid_arguments"
+        try:
+            project = authorize(name, args.project, self._token_getter())
+        except AuthorizationDenied as denied:
+            return "", denied.code
+        if isinstance(args, MemorySaveArgs):
+            work = self._server.memory_save(
+                content=args.content,
+                source=args.source,
+                project=project,
+                tags=args.tags,
+                importance=args.importance,
+            )
+        else:
+            work = self._server.memory_search(
+                query=args.query,
+                project=project,
+                memory_type=None,
+                top_k=args.top_k,
+                max_tokens=args.max_tokens,
+                strict=True,
+            )
+        try:
+            return await self._limiter.run(work, self._timeout), None
+        except BusyError:
+            return "", "busy"
+        except WorkTimeoutError:
+            return "", "timeout"
+        except Exception:
+            return "", "internal_error"

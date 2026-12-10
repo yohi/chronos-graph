@@ -448,7 +448,7 @@ def test_remote_settings_defaults(monkeypatch, default_settings):
     assert s.remote_max_concurrent_requests == 8
     assert s.remote_request_timeout_seconds == 30
     assert s.remote_max_request_body_bytes == 262144
-    assert s.remote_shutdown_grace_seconds == 35
+    assert s.remote_shutdown_grace_seconds == 50
     assert s.remote_model_revision == ""
 
 

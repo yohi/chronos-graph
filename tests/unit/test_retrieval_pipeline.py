@@ -167,3 +167,51 @@ async def test_search_filters_graph_results_by_project() -> None:
     result_ids = {item["memory_id"] for item in result["results"]}
     assert result_ids == {str(proj_a_memory.id), str(proj_a_graph_memory.id)}
     assert str(proj_b_graph_memory.id) not in result_ids
+
+
+# --- Issue #386: strict モード (検索 0 件と障害の区別) ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["vector", "keyword"])
+async def test_strict_search_raises_on_source_failure(failing: str) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from context_store.retrieval.pipeline import RetrievalPipeline, SearchSourceError
+
+    vector = MagicMock()
+    keyword = MagicMock()
+    vector.search = AsyncMock(return_value=[])
+    keyword.search = AsyncMock(return_value=[])
+    locals()[failing].search.side_effect = RuntimeError("storage down")
+    pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
+    pipeline.vector_search = vector
+    pipeline.keyword_search = keyword
+    pipeline.query_analyzer = MagicMock()
+    pipeline.query_analyzer.analyze.return_value = MagicMock(
+        vector_weight=1.0, keyword_weight=1.0, graph_weight=0.0, graph_depth=1
+    )
+
+    with pytest.raises(SearchSourceError):
+        await pipeline.search("q", project="p", strict=True)
+
+
+@pytest.mark.asyncio
+async def test_non_strict_search_keeps_degraded_behavior() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from context_store.retrieval.pipeline import RetrievalPipeline
+
+    pipeline = RetrievalPipeline.__new__(RetrievalPipeline)
+    pipeline.vector_search = MagicMock(search=AsyncMock(side_effect=RuntimeError("down")))
+    pipeline.keyword_search = MagicMock(search=AsyncMock(return_value=[]))
+    pipeline.query_analyzer = MagicMock()
+    pipeline.query_analyzer.analyze.return_value = MagicMock(
+        vector_weight=1.0, keyword_weight=1.0, graph_weight=0.0, graph_depth=1
+    )
+    pipeline.result_fusion = MagicMock()
+    pipeline.result_fusion.fuse_multiple_sources.return_value = []
+    pipeline.post_processor = MagicMock(process=AsyncMock(return_value=[]))
+
+    result = await pipeline.search("q", project="p")
+    assert result["results"] == []

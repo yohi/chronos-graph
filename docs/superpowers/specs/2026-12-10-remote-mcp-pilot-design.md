@@ -636,3 +636,10 @@ architecture and authorization boundary.
   resolves CUDA-enabled torch, which makes the image 10.4 GB uncompressed; a
   CPU-only lock is left to the Owner.
 - SDK (S1): stays on `mcp==1.29.0` (§8a).
+- Concurrent saves (final review): the dispatcher serializes `memory_save`
+  with a remote-only lock taken inside the limited task. Without it, two saves
+  of different content race in the shared pipeline: one links graph edges to
+  the other's committed memory before its graph node exists, the
+  `memory_edges` foreign key fails, and the save rolls back as
+  `internal_error`. Searches stay concurrent. The shared pipeline and stdio are
+  unchanged; concurrent stdio tool calls keep the pre-existing race.

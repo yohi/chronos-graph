@@ -140,6 +140,10 @@ file.
   similarity-based, so a retry may or may not merge with the first attempt.
 - Timed-out work keeps its slot until it finishes, so it still counts against
   the concurrency limit.
+- `memory_save` calls run one at a time; searches run concurrently. Concurrent
+  saves of different content otherwise race in the shared ingestion pipeline
+  (graph edges to a memory whose graph node does not exist yet). Waiting saves
+  hold their slot, and the wait counts toward the request timeout.
 - Client disconnects and MCP `notifications/cancelled` do not cancel accepted
   work.
 - Shutdown budget (`REMOTE_SHUTDOWN_GRACE_SECONDS`, default 50):

@@ -5,10 +5,11 @@ agent behavior is defined in [AGENTS.md](AGENTS.md). Configuration reference:
 [docs/configuration.md](docs/configuration.md). The dedicated remote contract is
 [docs/remote-mcp.md](docs/remote-mcp.md).
 
-**Language migration status:** English is canonical under the
+English is the canonical specification language under the
 [yohi documentation standard](https://github.com/yohi/.github/blob/926a5360f38a9daf9bcb59cfb60c5cf2a178428d/docs/documentation-architecture.md).
-Existing detailed Japanese sections remain normative until translated without
-semantic loss. This is one specification; there is no separate localized SPEC.
+Japanese text is retained only where it is literal classifier input, a
+legacy link anchor or a link to a historical record. There is no separate
+localized normative SPEC.
 
 ## Naming and compatibility
 
@@ -2452,206 +2453,370 @@ Frontend package manager migrated from npm to pnpm:
 
 ---
 
-## 19. Agent Skills Distribution (Agent 資産同期)
+<a id="19-agent-skills-distribution-agent-資産同期"></a>
 
-### 19.1 目的
+## 19. Agent Skills Distribution (agent asset synchronization)
 
-Save / Recall の記憶運用ルールを、常時 context を消費する system prompt の手動コピーから、必要時にロードする global Agent Skills へ一本化する。リポジトリ内の `agent-assets/` を SSOT とし、`scripts/bootstrap.sh` が内部 CLI `scripts/sync_agent_assets.py` に委譲して導入・同期・検証・ロールバックまでを完結させる。
+<a id="191-目的"></a>
 
-- 対応 Agent: `claudecode` / `codex` / `opencode`（公式の global 設置経路が確立した Agent のみ）
-- 対象外: Cursor CLI / Antigravity への配布、ユーザー管理資産の自動削除・自動 migration（非破壊検出と warning は対象）、wheel への Agent 資産同梱と専用 installer CLI の追加
-- 非破壊契約: 既存 instructions の marker 外は byte-for-byte 保持、他 Skills は変更しない
-- 詳細な運用規則は各 `SKILL.md` が唯一の SSOT とする。Recall は task start / prior-work 参照 / 既知解決があり得る error / convention decision での project-scoped 検索、結果の可視化、current state への grounding を維持する。Save は `selective` での完了・failure-to-success trigger、Semantic / Procedural 形式、自律的な `memory_save`、ローカル stdio で公開済みかつ承認済みの場合の 8,000 文字時の `session_flush` を維持する。Remote Pilot では公開された保存・検索のみを使用し、`session_flush` や all-mode 取り込みを代替実行しない。詳細な行動規則は Skill を正本とする。
-- この配布レイヤーは `memory_save`、`memory_search`、`session_flush` の API・発火 semantics、`CHRONOS_INGESTION_MODE` の意味、turn-end ingestion の payload / 送信処理、storage / retrieval engine、既存の Cursor / Antigravity payload parser を変更しない。
+### 19.1 Purpose
 
-### 19.2 Repository SSOT (`agent-assets/`)
+Replace manually copied, permanently context-consuming memory system prompts
+with global Agent Skills loaded when needed. Repository-owned agent-assets/
+is the single source of truth (SSOT). scripts/bootstrap.sh delegates to
+the internal CLI scripts/sync_agent_assets.py to install, synchronize, verify
+and roll back assets.
+
+- Supported agents: claudecode / codex / opencode (only agents with
+  established official global installation paths).
+- Out of scope: distribution to Cursor CLI / Antigravity; automatic deletion
+  or migration of user-managed assets (nondestructive detection and warnings
+  are in scope); bundling agent assets into wheels or adding a dedicated
+  installer CLI.
+- Nondestructive contract: preserve existing instructions outside markers
+  byte-for-byte and do not change other Skills.
+- Each SKILL.md is the sole SSOT for detailed behavior. Recall retains its
+  task-start, prior-work reference, potentially known error resolution and
+  convention-decision triggers, project-scoped retrieval, visible results
+  and grounding against current state. Save retains selective-mode
+  completion and failure-to-success triggers, Semantic/Procedural formats,
+  autonomous memory_save within authorized scope, and the 8,000-character
+  session_flush trigger where local stdio exposes it and its use is authorized.
+  Remote pilot permits only exposed, authorized save/search; do not emulate
+  session_flush or all-mode ingestion. Refer to the Skills for detailed rules.
+- The distribution layer does not change memory_save, memory_search or
+  session_flush APIs or trigger semantics, CHRONOS_INGESTION_MODE meaning,
+  turn-end ingestion payload or transport processing, storage/retrieval engine,
+  or existing Cursor/Antigravity payload parsers.
+
+### 19.2 Repository SSOT (agent-assets/)
 
 ```text
 agent-assets/
-├── minimal-instructions.md          # render token テンプレート
+├── minimal-instructions.md          # Render-token template
 └── skills/
     ├── chronos-memory-recall/
     │   ├── SKILL.md
-    │   └── .chronosgraph-managed    # 所有 sentinel
+    │   └── .chronosgraph-managed    # Ownership sentinel
     └── chronos-memory-save/
         ├── SKILL.md
         └── .chronosgraph-managed
 ```
 
-- sentinel は正確に `owner=chronosgraph\nformat=1\n`（28 bytes）。形式不一致は所有と推定せず collision として扱う。
-- `minimal-instructions.md` は render token `{{BUNDLE_SHA256}}` / `{{INGESTION_MODE}}` / `{{SAVE_MODE_RULE}}` を保持し、同期時にすべて置換する。token のまま対象へ配置しない。
-- 旧 `docs/agent-prompts/` 配下の system prompt template は削除済み。legacy 検出器の regression 用 fixture のみ `tests/fixtures/agent_assets/` に保持し、runtime は読まない。
+- The sentinel is exactly `owner=chronosgraph\nformat=1\n` (28 bytes).
+  A format mismatch is a collision, not evidence of ownership.
+- minimal-instructions.md retains render tokens {{BUNDLE_SHA256}},
+  {{INGESTION_MODE}}, and {{SAVE_MODE_RULE}}; replace all at synchronization.
+  Never install unresolved tokens.
+- Old system-prompt templates under docs/agent-prompts/ were removed.
+  Only regression fixtures for legacy detection remain in
+  tests/fixtures/agent_assets/; runtime does not read them.
 
-### 19.3 対応 Agent と配置先
+<a id="193-対応-agent-と配置先"></a>
+
+### 19.3 Supported agents and destinations
 
 | Agent ID | Global Skills root | Global instructions | Approved instructions root |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `claudecode` | `~/.claude/skills/` | `~/.claude/CLAUDE.md` | `~/.claude/` |
 | `codex` | `~/.agents/skills/` | `${CODEX_HOME:-~/.codex}/AGENTS.md` | `${CODEX_HOME:-~/.codex}/` |
 | `opencode` | `~/.config/opencode/skills/` | `~/.config/opencode/AGENTS.md` | `~/.config/opencode/` |
 
-配置先は `scripts/agent_assets/models.py` の adapter table が唯一の定義源。Codex のみ `CODEX_HOME` 環境変数で instructions root を上書きできる（Skills root は常に `~/.agents/skills/`）。正式対応外 Agent への fallback prompt / asset 配布は行わない。将来 Agent は公式 global paths と自動検証方法が確定してから adapter に追加する。
+The adapter table in scripts/agent_assets/models.py is the sole definition
+of destinations. Only Codex can override its instructions root with
+CODEX_HOME; its Skills root is always ~/.agents/skills/. Do not distribute
+fallback prompts/assets to unsupported agents. Add future adapters only
+after official global paths and automated verification are established.
 
-### 19.4 Bundle digest と managed block render
+<a id="194-bundle-digest-と-managed-block-render"></a>
 
-- SSOT 配下の全 regular file を relative POSIX path 昇順でソートし、各 file について `8-byte big-endian path 長 + path bytes + 8-byte big-endian content 長 + content bytes` を順に SHA-256 へ入力する（長さプレフィックス方式）。SSOT 内の symlink と未定義 file type は validation error。
-- digest と期待 block は毎回 SSOT から再計算し、利用者側コピーを入力にしない。digest は SSOT 整合判定専用で、外部互換性を持たない。
-- render 済み block は `chronosgraph-bundle` metadata comment に bundle SHA-256 と ingestion mode を記録する。render token は対象へ残してはならない。
-- `SAVE_MODE_RULE` は mode 固定文言:
+### 19.4 Bundle digest and managed block rendering
+
+- Sort every regular file in the SSOT by ascending relative POSIX path.
+  For each file, feed SHA-256 the following sequence: 8-byte big-endian path
+  length, path bytes, 8-byte big-endian content length, content bytes.
+  Symlinks and undefined file types within the SSOT are validation errors.
+- Recompute the digest and expected block from SSOT every time; never use
+  installed copies as input. The digest is solely for SSOT consistency,
+  without an external compatibility contract.
+- The rendered block records bundle SHA-256 and ingestion mode in its
+  chronosgraph-bundle metadata comment. No render tokens may remain.
+- SAVE_MODE_RULE has fixed text by mode:
 
 ```text
 selective: In selective mode, load and follow `chronos-memory-save` when its save trigger applies.
 all: In all mode, do not call `memory_save` or `session_flush`; turn-end ingestion owns saving.
 ```
 
-### 19.5 所有境界
+<a id="195-所有境界"></a>
 
-- instructions は marker pair（`<!-- BEGIN CHRONOSGRAPH MANAGED: agent-memory -->` 〜 `<!-- END CHRONOSGRAPH MANAGED: agent-memory -->`）で囲まれた範囲のみ所有する。0 組（新規作成）または 1 組のみ許可し、重複・片側欠損・順序逆転は write 前 error。新 target bytes は常に `prefix + rendered block + suffix` として構築する。
-- Skill は同名 directory が正確な sentinel を含む regular file を持つ場合のみ所有。未存在なら create、sentinel 無し・非 regular・内容不一致は collision として拒否。
-- Skills root 配下の非所有 entry（他のユーザー管理 Skills を含む）は relative path / `lstat` type / fingerprint（regular file は content SHA-256、symlink は link target bytes、directory は構造的存在）で snapshot し、apply 前後で一致を要求する。unsupported special file は preflight collision。所有 Skill 配下の非 SSOT entry は staging 複製によって保持され、snapshot 検証対象外である（§19.8）。
+### 19.5 Ownership boundary
 
-### 19.6 Preflight（write 前に全対象を検証し、部分更新を許さない）
+- Instructions ownership is limited to the range enclosed by
+  `<!-- BEGIN CHRONOSGRAPH MANAGED: agent-memory -->` and
+  `<!-- END CHRONOSGRAPH MANAGED: agent-memory -->`. Allow zero pairs
+  (creation) or one pair only; reject duplicates, missing counterpart or
+  reversed order before writes. Always construct new target bytes as
+  prefix + rendered block + suffix.
+- Own a Skill only when its same-named directory contains a regular file
+  with the exact sentinel. Create if absent; reject missing, nonregular
+  or mismatched sentinel as collision.
+- Snapshot unowned entries beneath the Skills root, including other
+  user-managed Skills, by relative path, lstat type and fingerprint
+  (content SHA-256 for regular files, link-target bytes for symlinks,
+  structural existence for directories). Require equality before/after
+  apply. Unsupported special files are preflight collisions. Preserve
+  non-SSOT entries inside owned Skills by staging replication; these are
+  outside snapshot verification (§19.8).
 
-1. **instructions symlink**: 既存親 directory の symlink、broken、cyclic（ELOOP）、解決先が承認 root 外、non-regular target はすべて preflight error。root 内 leaf symlink は symlink 自体を保持したまま、解決先の regular file を更新対象とする。shared instructions symlink は初期実装では未サポートであり、検出時は collision とする。shared root を許可する将来変更には明示的な opt-in と承認済み root の指定を要する。
-2. **legacy prompt 検出**: 安定 heading + versioned byte 長 + SHA-256 の fingerprint をメモリ内で照合し、prompt 本文は出力しない。
-   - `selective`: Save / Recall とも手動削除を促す warning のみで継続。
-   - `all`: legacy Save は preflight collision として全 write・hook setup 前に拒否（Recall は warning のみ）。legacy Save が残る `selective` → `all` 切替は必ず拒否され、手動削除後の再実行でのみ進行する。
-3. **OpenCode `all` hook config**: `opencode.jsonc` / `oh-my-opencode.jsonc` が存在する場合は collision（strict JSON writer は書き換えない）。`opencode.json` 未存在なら plugin のみの minimal JSON を作成、存在すれば `plugin` 配列へ `@yohi/opencode-plugin-chronos-turn-end` を一度だけ追加し、他 key を保持する。
+<a id="196-preflightwrite-前に全対象を検証し部分更新を許さない"></a>
 
-1 対象でも失敗した場合（marker 重複・SSOT 破損・collision 等）は全対象を無変更のまま終了する。
+### 19.6 Preflight (validate all targets before writes; no partial updates)
 
-### 19.7 OpenCode `all` モードの registry 前提条件（production のみ）
+1. **Instructions symlinks:** Existing parent-directory symlink, broken
+   link, cyclic link (ELOOP), target outside approved root or nonregular
+   target are all preflight errors. For an in-root leaf symlink, preserve
+   the symlink itself and update its resolved regular file. Shared
+   instructions symlinks are unsupported in the initial implementation
+   and are collisions. Any future shared-root support requires explicit
+   opt-in and an approved root.
+2. **Legacy prompt detection:** Match stable heading, versioned byte length
+   and SHA-256 fingerprint in memory; never output prompt text.
+   - selective: warn to manually remove legacy Save/Recall and continue.
+   - all: legacy Save causes preflight collision before any write or
+     hook setup; Recall only warns. A selective-to-all switch with legacy
+     Save present must be rejected and may proceed only after manual
+     removal and rerun.
+3. **OpenCode all-mode hook configuration:** Existing opencode.jsonc or
+   oh-my-opencode.jsonc is a collision (strict JSON writer never rewrites
+   it). If opencode.json is absent, create minimal plugin-only JSON;
+   otherwise append @yohi/opencode-plugin-chronos-turn-end exactly once
+   to plugin array, preserving other keys.
 
-- 前提: ユーザー所有の `~/.npmrc` が `@yohi:registry=https://npm.pkg.github.com` マッピングと非空の `//npm.pkg.github.com/:_authToken`（`${ENV_VAR}` 参照可）を持つこと。`.npmrc` / `bunfig.toml` / token を create・rewrite・log・persist しない。
-- GitHub Packages の package metadata を read-only probe し、401/403 は `registry-probe-access`、その他のネットワーク系 failure は `registry-probe-network`、credential 不備は `registry-probe-credential` として `PluginRegistryPrerequisiteError` で preflight 拒否する。diagnostic に token 値・response body・credential path は含めない。
-- dry-run では probe を実行しない（オフライン dry-run を可能にする意図的な例外。network I/O は同期対象の状態検証に含めない）。
-- 現行実装の credential 解決源は `~/.npmrc` のみ。Bun 固有の `bunfig.toml` precedence 解決は将来拡張とする。
+If even one target fails (duplicate marker, corrupt SSOT, collision, etc.),
+exit without changing any target.
 
-### 19.8 Transaction（production apply）
+<a id="197-opencode-all-モードの-registry-前提条件production-のみ"></a>
 
-適用順序: journal 生成（private temp directory）→ preflight 状態の再検証（TOCTOU 対策）→ Skills / instructions の適用 → hook artifacts（wrapper / `opencode.json`）→ post-write verification → commit。
+### 19.7 OpenCode all-mode registry prerequisites (production only)
 
-- **wrapper**: canonical set が `claudecode` または `codex` を含む `all` モードでのみ `scripts/chronos-turn-hook.sh`（Windows は `.cmd`）を作成。2 行目に管理 marker（`# chronosgraph-managed: turn-hook-wrapper format=1` / Windows は `rem ...`）を要求し、marker 無き同名 wrapper は hook collision。interpreter は local `.venv` → `uv` → `python` の順で `scripts/agent_turn_hook.py` を呼ぶ。`scripts/agent_turn_hook.py` 自体は変更しない。
-- **Skill**: 対象 parent 内の staging に既存 target を snapshot どおり複製し、`SKILL.md` と `.chronosgraph-managed` のみ SSOT から置換してから atomic swap。
-- **instructions**: 同一 directory の temporary file へ permission 保持で書き atomic replace。未存在なら作成する。
-- journal 生成後の全例外は rollback を 1 回実行してから `ApplyError` として報告。`build_bundle` / preflight 失敗は journal 生成前に発生するため rollback しない。
-- rollback は逆順で実行し、preflight snapshot と現在値が一致する owned path のみ復元。外部変更があった path は触れず backup artifact を保持して報告する。今回作成した path は transaction が作成したことを確認できる場合のみ除去。rollback 自体の失敗も別 category で報告し非ゼロ終了。
-- bootstrap は `set -e` により helper 失敗時に `Bootstrap complete!` を表示しない。
+- Require user-owned ~/.npmrc with @yohi:registry=https://npm.pkg.github.com
+  and nonempty //npm.pkg.github.com/:_authToken (environment references such
+  as `${ENV_VAR}` allowed). Never create, rewrite, log or persist .npmrc,
+  bunfig.toml or tokens.
+- Read-only probe GitHub Packages metadata. Classify 401/403 as
+  registry-probe-access, other network failures as registry-probe-network,
+  invalid credentials as registry-probe-credential; reject preflight with
+  PluginRegistryPrerequisiteError. Diagnostics must not contain token value,
+  response body or credential path.
+- Do not probe in dry-run (intentional exception for offline dry-run;
+  network I/O is not part of target-state verification).
+- Current credential source is only ~/.npmrc. Bun-specific bunfig.toml
+  precedence resolution remains a future extension.
+
+<a id="198-transactionproduction-apply"></a>
+
+### 19.8 Transaction (production apply)
+
+Order: create journal (private temporary directory) → revalidate preflight
+state (TOCTOU defense) → apply Skills/instructions → hook artifacts
+(wrapper/opencode.json) → post-write verification → commit.
+
+- **Wrapper:** Only for all mode when canonical agent set includes
+  claudecode or codex, create scripts/chronos-turn-hook.sh (Windows .cmd).
+  Require managed marker on line 2
+  (`# chronosgraph-managed: turn-hook-wrapper format=1`, Windows `rem ...`);
+  existing same-named unmarked wrapper is a hook collision. Invoke
+  scripts/agent_turn_hook.py through local .venv, then uv, then python.
+  Do not modify agent_turn_hook.py itself.
+- **Skill:** Replicate the existing target according to snapshot into
+  staging under target parent; replace only SKILL.md and
+  .chronosgraph-managed from SSOT, then atomic swap.
+- **Instructions:** Write a temporary file in the same directory preserving
+  permissions; atomic replace. Create if absent.
+- After journal creation, run rollback once on any exception and report
+  ApplyError. build_bundle/preflight failures occur before journal creation
+  and do not roll back.
+- Rollback in reverse order; restore only owned paths whose current state
+  matches the preflight snapshot condition. Leave externally modified paths
+  untouched, retain backup artifact and report. Remove newly created paths
+  only when confirmed created by this transaction. Report rollback failure
+  as a separate category and exit nonzero.
+- bootstrap uses set -e, so helper failure prevents displaying
+  "Bootstrap complete!".
 
 ### 19.9 Post-write verification
 
-- SSOT bundle digest を**再計算**して preflight 値と照合する（preflight 値を信用しない）。
-- 全 target: Skill は SSOT と byte 一致かつ非所有 snapshot 一致、instructions は期待 content と byte 一致（marker 外保持を包含）。
+- Recompute SSOT bundle digest and compare against preflight value; do not
+  trust the preflight digest alone.
+- Every target: Skill bytes equal SSOT and unowned snapshot matches;
+  instructions equal expected bytes, including preservation outside markers.
 
 ### 19.10 Dry-run
 
-- production と同一の parse / validation / render / 比較を行い、bundle digest と target ごとの `create` / `update` / `unchanged` / diagnostics を出力する。
-- staging・temporary file・directory 作成を含む filesystem write を一切行わない。production で失敗する preflight 状態は dry-run も非ゼロ終了する（§19.7 の registry probe のみ例外）。
+- Use same parsing, validation, rendering and comparison as production;
+  output bundle digest and per-target create/update/unchanged/diagnostics.
+- No filesystem writes, including staging, temp files or directories.
+  Preflight states rejected in production also exit nonzero in dry-run;
+  §19.7 registry probe is the only exception.
 
-### 19.11 内部 CLI 契約
+<a id="1911-内部-cli-契約"></a>
+
+### 19.11 Internal CLI contract
 
 ```bash
-# CSV を受け付ける唯一の口。canonical Agent ID を 1 行 1 件で出力
-python scripts/sync_agent_assets.py canonicalize --agents "opencode,claudecode,codex,opencode"
+# Only CSV entry point: emit one canonical Agent ID per line
+uv run python scripts/sync_agent_assets.py canonicalize --agents "opencode,claudecode,codex,opencode"
 
-# sync は繰り返し --agent のみ受け付ける（CSV 再分割なし）
-python scripts/sync_agent_assets.py sync \
+# sync accepts repeated --agent only (no CSV splitting)
+uv run python scripts/sync_agent_assets.py sync \
   --repo-root . --mode production --ingestion-mode all \
   --agent claudecode --agent opencode
 ```
 
-- `--agents` は必須かつ 1 回のみ。空値・空要素・未知 ID（`notcodex` のような substring も含む）を拒否し、canonical order へ正規化して重複除去する。環境変数からの暗黙補完・substring 判定は禁止。
-- bootstrap は canonicalize を依存 install・`.env` 作成・MCP 設定生成など全 filesystem side effect より前に 1 回実行し、得た canonical set を dry-run 表示と helper 呼び出しの唯一の入力とする。hook 側は canonical set の厳密な membership のみを使用する。
-- 各 selected Agent には `selective` / `all` のいずれでも両 Skills と managed instruction block を同期する。`all` では同じ canonical set に含まれる Agent の hook artifact だけを同一 transaction で同期する。
-- `--source=local|remote` は MCP server の実行方式だけを選ぶ。Agent asset は常に実行中 bootstrap と同じ checkout または release tarball の `agent-assets/` から同期し、`--source` で切り替わらない。`--non-interactive` でも Agent は暗黙選択せず、`--agents` を必須とする。
-- error / warning 出力は Agent ID・path・phase・action・不一致 category・digest・復旧 artifact 識別子のみ。instructions 本文・他 Skill 本文・prompt 本文・credential は出力しない。preflight 拒否は exit 2、apply / rollback 失敗は exit 1。
+- --agents is required exactly once. Reject empty value/element and unknown
+  IDs (including substrings such as notcodex). Normalize canonical order
+  and deduplicate; no implicit environment fallback or substring matching.
+- bootstrap runs canonicalize once before any filesystem side effect,
+  including dependency installation, .env creation and MCP configuration.
+  The resulting canonical set is the sole input for dry-run display and
+  helper invocation. Hooks use exact membership of that set.
+- Synchronize both Skills and managed block for every selected agent in
+  selective and all modes. In all mode, synchronize only hook artifacts
+  of agents in the same canonical set and same transaction.
+- --source=local|remote selects the local MCP server launch method, not
+  managed HTTP. Agent assets always come from agent-assets/ in the
+  bootstrap's own checkout or release tarball, independent of --source.
+  --agents is mandatory even with --non-interactive; no implicit selection.
+- Error/warning output is restricted to agent ID, path, phase, action,
+  mismatch category, digest and recovery-artifact identifier. Never output
+  instruction text, other Skill text, prompt text or credentials.
+  Preflight rejection exits 2; apply/rollback failure exits 1.
 
-### 19.12 コンポーネント構成
+<a id="1912-コンポーネント構成"></a>
 
-| ファイル | 役割 |
-|---|---|
-| `agent-assets/` | Agent 資産 SSOT（§19.2） |
-| `scripts/sync_agent_assets.py` | 内部 CLI エントリポイント（`canonicalize` / `sync`） |
-| `scripts/agent_assets/models.py` | Agent ID・mode・adapter・plan 等の型と `parse_agent_csv` |
-| `scripts/agent_assets/bundle.py` | SSOT 検証・digest 計算・block render |
-| `scripts/agent_assets/preflight.py` | marker 解析・legacy 検出・plan 生成 |
-| `scripts/agent_assets/preflight_files.py` | instructions symlink containment・Skill 所有判定・snapshot |
-| `scripts/agent_assets/hooks.py` | wrapper / OpenCode plugin 設定の plan と registry probe |
-| `scripts/agent_assets/transaction.py` | apply / verify / rollback のファサード |
-| `scripts/agent_assets/transaction_*.py` | staging・journal・rollback・post-write verification |
-| `scripts/agent_assets/cli.py` | CLI 境界・決定論的 plan 出力・redacted diagnostics |
-| `scripts/bootstrap.sh` | `--agents` の 1 回 parse と helper 委譲 |
+### 19.12 Components
 
-各新規 Python module は pure 250 行以下を維持し、runtime 依存は標準ライブラリと既存の pyyaml（SKILL.md frontmatter 検証のみに使用）に限る。
+| File | Role |
+| --- | --- |
+| agent-assets/ | Agent asset SSOT (§19.2) |
+| scripts/sync_agent_assets.py | Internal CLI entry point (canonicalize / sync) |
+| scripts/agent_assets/models.py | Agent IDs, modes, adapters, plans and parse_agent_csv |
+| scripts/agent_assets/bundle.py | SSOT validation, digest and block rendering |
+| scripts/agent_assets/preflight.py | Marker parsing, legacy detection, plan generation |
+| scripts/agent_assets/preflight_files.py | Instructions symlink containment, Skill ownership and snapshot |
+| scripts/agent_assets/hooks.py | Wrapper/OpenCode plugin plan and registry probe |
+| scripts/agent_assets/transaction.py | Apply/verify/rollback facade |
+| scripts/agent_assets/transaction_*.py | Staging, journal, rollback and post-write verification |
+| scripts/agent_assets/cli.py | CLI boundary, deterministic plan and redacted diagnostics |
+| scripts/bootstrap.sh | Single --agents parse and helper delegation |
 
-### 19.13 テスト
+Each new Python module must remain at most 250 pure lines. Runtime
+dependencies are limited to the standard library and existing pyyaml
+(used only for SKILL.md frontmatter validation).
 
-- Unit: `tests/unit/test_agent_asset_sources.py`（SSOT 構造・frontmatter・sentinel）、`tests/unit/test_sync_agent_assets.py`（parser・digest・marker・所有・symlink・legacy・transaction・diagnostics）、`tests/unit/test_bootstrap_agent_assets.py`（CLI 契約・委譲・dry-run・完了メッセージ抑止）、`tests/unit/test_bootstrap_messages.py`（旧案内削除の regression）
-- Integration: `tests/integration/test_sync_agent_assets.py`（temporary HOME での e2e・rollback・symlink 分類）、`tests/integration/test_opencode_turn_end_plugin.cjs`（`session.idle` → `scripts/agent_turn_hook.py` の plugin 契約）
-- 必須 regression matrix: SSOT の missing / malformed template・Skill layout・sentinel・render token、3 Agent の clean install、同一 SSOT の no-op re-sync、marker 外 instructions と他 Skills の保持、SSOT 更新時の所有範囲だけの更新、mode switch、multi-Agent preflight failure 時の部分更新なし、I/O / post-write verification / hook setup / rollback failure、in-root / shared / root-external / broken / cyclic / parent symlink、legacy Save / Recall の mode guard、dry-run 前後の filesystem snapshot、OpenCode plugin の `session.idle` dispatch を検証する。3 Agent × 2 ingestion mode の clean install・再同期・mode switch・hook artifact は一時 HOME で manual QA も行う。
-- fixtures: `tests/fixtures/agent_assets/legacy-save-v1.md` / `legacy-recall-v1.md`（legacy fingerprint 検出の pinned 入力）
+<a id="1913-テスト"></a>
 
-### 19.14 要求トレーサビリティとリスク対応
+### 19.13 Tests
 
-旧設計仕様書（削除済み `2026-08-27-agent-skills-distribution-design`）の要求・受入基準の対応表と主要リスクの緩和策を本節に集約する。要求定義の原文（`REQUIREMENTS_2026-08-14.md`）はリポジトリに存在しないため、内容列がその趣旨を要約する。
+- Unit: tests/unit/test_agent_asset_sources.py (SSOT structure, frontmatter,
+  sentinel); tests/unit/test_sync_agent_assets.py (parser, digest, markers,
+  ownership, symlinks, legacy, transaction, diagnostics);
+  tests/unit/test_bootstrap_agent_assets.py (CLI contract, delegation,
+  dry-run, suppression of completion message);
+  tests/unit/test_bootstrap_messages.py (regression for removed legacy guidance).
+- Integration: tests/integration/test_sync_agent_assets.py (end-to-end,
+  rollback and symlink classification in temporary HOME);
+  tests/integration/test_opencode_turn_end_plugin.cjs (session.idle to
+  scripts/agent_turn_hook.py plugin contract).
+- Mandatory regression matrix: missing/malformed SSOT template, Skill layout,
+  sentinel and render token; clean install for all three agents; no-op
+  re-sync with identical SSOT; preserve instructions outside markers and
+  other Skills; update only owned scope on SSOT changes; mode switch; no
+  partial update on multi-agent preflight failure; I/O, post-write
+  verification, hook setup and rollback failures; in-root/shared/root-external/
+  broken/cyclic/parent symlinks; legacy Save/Recall mode guard; filesystem
+  snapshot before/after dry-run; OpenCode session.idle plugin dispatch.
+  Also manually QA clean install, re-sync, mode switch and hook artifacts
+  for 3 agents × 2 ingestion modes in temporary HOME.
+- Fixtures: tests/fixtures/agent_assets/legacy-save-v1.md and
+  legacy-recall-v1.md (pinned legacy fingerprint inputs).
 
-#### 要求（Functional Requirements）
+<a id="1914-要求トレーサビリティとリスク対応"></a>
 
-| 要件 | SPEC 上の充足箇所 | 内容 |
-|---|---|---|
-| R1 / R4 / R14 | §19.1、§19.2 | 2 つのメモリ Skill を詳細運用規則の唯一 SSOT とし、旧 system prompt を削除 |
-| R2 | §19.3 | 3 Agent（Claude Code / Codex / OpenCode）の global Skills root へ導入 |
-| R3 | §19.2、§19.4 | 常時 block を Skill routing と mode guard に限定 |
-| R5 / R6 | §19.1、§19.4 | Recall / Save behavior と ingestion mode の意味を維持 |
-| R7 / R8 | §19.11、§19.12 | bootstrap 経由で導入済み状態まで完了 |
-| R9 | §19.5、§19.6、§19.8 | marker / owned directory / symlink 境界と非所有 entry の snapshot 検証 |
-| R10 / R13 | §19.2、§19.4、§19.9 | Repository SSOT から digest 比較で再同期 |
-| R11 | §19.8、§19.9、§19.10 | 存在確認、digest、transaction rollback、非破壊性を完了条件化 |
-| R12 | §19.3、§19.11 | 正式対応 3 Agent のみ許可 |
-| R15 | §19.2（README / `docs/agent-setup-protocol.md` の更新は完了済み） | README・AGENTS・Protocol・bootstrap の旧参照を削除 |
-| R16 | §19.10、§19.13 | temporary file も作らない dry-run と filesystem snapshot test |
+### 19.14 Requirements traceability and risk mitigation
 
-#### 受入基準（Acceptance Criteria）
+This section consolidates requirements, acceptance criteria and major
+mitigations from the former design (removed
+2026-08-27-agent-skills-distribution-design). The original
+REQUIREMENTS_2026-08-14.md is not in this repository; the descriptions
+summarize its intent.
 
-| 受入基準 | SPEC 上の充足箇所 | 内容 |
-|---|---|---|
-| AC1 / AC2 | §19.2、§19.11、§19.12 | 手動 copy 無しの自動導入と minimal instructions |
-| AC3 / AC4 / AC5 | §19.1、§19.4、§19.11 | 両 mode の Recall、selective Save、`all` hook を維持 |
-| AC6 / AC7 | §19.5、§19.6、§19.8 | marker 外 instructions と他 Skills を snapshot 検証 |
-| AC8 / AC9 | §19.6〜§19.9、§19.11 | digest 再同期と setup 完了前検証 |
-| AC10 | §19.10、§19.13 | dry-run の write 禁止と filesystem snapshot test |
-| AC11 / AC12 | §19.2、README | 旧案内と旧 system prompt source を削除し、既存 copy は read-only 検出 |
-| AC13 | §19.1、§19.11 | 正式対応外 Agent へ fallback しない |
-| AC14 | §19.1、§19.2、§19.13 | memory API・発火仕様・ingestion mode の回帰防止 |
-| AC15 | §19.11、§19.13 | `--agents` の 1 回だけの厳格な parse、canonical set 共有、side effect 前検証 |
-| AC16 | §19.5、§19.6、§19.13 | canonical path root containment と shared symlink の collision 拒否 |
-| AC17 | §19.8、§19.9、§19.13 | post-write / hook failure および rollback failure を含む transaction rollback |
-| AC18 | §19.2、§19.6、§19.13 | legacy prompt warning、selective / `all` 共存 guard、upgrade integration |
+<a id="要求functional-requirements"></a>
 
-#### 主要リスクと緩和策
+#### Functional requirements
 
-| リスク | 緩和策 |
-|---|---|
-| ユーザー管理の同名 Skill を上書き | sentinel 無しの同名 directory は preflight collision（§19.5） |
-| 壊れた marker でユーザー本文を誤置換 | marker 重複・片側欠損・入れ子を write 前に拒否（§19.5） |
-| 複数 Agent 同期の途中失敗 | 全対象 preflight、staged apply、ChronosGraph 所有部分の rollback（§19.6、§19.8） |
-| 外部 root を指す instructions symlink で非所有領域を変更 | canonical path containment、shared root opt-in、preflight collision（§19.6） |
-| post-write 検証 / `all` hook setup 失敗による部分更新 | hook artifact を含む transaction journal、逆順 rollback、rollback failure 報告（§19.8） |
-| mode 切替で古い Save rules が誤発火 | block と Skill description の mode guard を更新（§19.4） |
-| 旧 Save prompt と `all` managed block の併存で Agent が直接保存 | legacy prompt の read-only 検出、warning、`all` preflight collision、手動移行後再実行（§19.6） |
-| SSOT 更新漏れ | target と current source の SHA-256 digest を完了時に再照合（§19.9） |
-| dry-run の隠れた副作用 | staging を含む write API を呼ばず filesystem snapshot test で保証（§19.10、§19.13） |
-| 将来 Agent の不確実な配置仕様 | 公式 global paths と検証方法が確定するまで adapter を追加しない（§19.3） |
+| Requirement | SPEC coverage | Description |
+| --- | --- | --- |
+| R1 / R4 / R14 | §19.1, §19.2 | Two memory Skills are sole SSOT for detailed behavior; remove old system prompts |
+| R2 | §19.3 | Install in global Skills roots of Claude Code, Codex, OpenCode |
+| R3 | §19.2, §19.4 | Always-loaded block limited to Skill routing and mode guard |
+| R5 / R6 | §19.1, §19.4 | Preserve Recall/Save behavior and ingestion mode meaning |
+| R7 / R8 | §19.11, §19.12 | Complete installed state through bootstrap |
+| R9 | §19.5, §19.6, §19.8 | Marker, owned-directory and symlink boundaries; unowned snapshot verification |
+| R10 / R13 | §19.2, §19.4, §19.9 | Resynchronize from repository SSOT with digest comparison |
+| R11 | §19.8, §19.9, §19.10 | Existence, digest, transactional rollback and nondestructiveness as completion conditions |
+| R12 | §19.3, §19.11 | Allow only three officially supported agents |
+| R15 | §19.2 (README / docs/agent-setup-protocol.md updated) | Remove old references from README, AGENTS, protocol, bootstrap |
+| R16 | §19.10, §19.13 | No temporary files in dry-run; filesystem snapshot test |
+
+<a id="受入基準acceptance-criteria"></a>
+
+#### Acceptance criteria
+
+| Criterion | SPEC coverage | Description |
+| --- | --- | --- |
+| AC1 / AC2 | §19.2, §19.11, §19.12 | Automated installation without manual copy; minimal instructions |
+| AC3 / AC4 / AC5 | §19.1, §19.4, §19.11 | Preserve Recall in both modes, selective Save, all-mode hook |
+| AC6 / AC7 | §19.5, §19.6, §19.8 | Snapshot verification for instructions outside markers and other Skills |
+| AC8 / AC9 | §19.6–§19.9, §19.11 | Digest re-sync and verification before setup completion |
+| AC10 | §19.10, §19.13 | No dry-run writes; filesystem snapshot test |
+| AC11 / AC12 | §19.2, README | Remove old guidance and old prompt sources; read-only detection of existing copies |
+| AC13 | §19.1, §19.11 | No fallback for unsupported agents |
+| AC14 | §19.1, §19.2, §19.13 | Prevent regression of memory API, trigger semantics, ingestion mode |
+| AC15 | §19.11, §19.13 | Strict single --agents parse, shared canonical set, validation before side effects |
+| AC16 | §19.5, §19.6, §19.13 | Canonical path root containment; reject shared symlink collision |
+| AC17 | §19.8, §19.9, §19.13 | Transactional rollback including post-write/hook failure and rollback failure |
+| AC18 | §19.2, §19.6, §19.13 | Legacy warning, selective/all coexistence guard, upgrade integration |
+
+<a id="主要リスクと緩和策"></a>
+
+#### Major risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Overwrite user-managed same-named Skill | Missing sentinel is a preflight collision (§19.5) |
+| Replace user text due to malformed markers | Reject duplicate, missing counterpart or nested markers before writes (§19.5) |
+| Partial multi-agent synchronization failure | All-target preflight, staged apply, rollback of ChronosGraph-owned parts (§19.6, §19.8) |
+| Modify unowned area through instructions symlink outside root | Canonical containment, shared-root opt-in, preflight collision (§19.6) |
+| Partial update from post-write or all-hook failure | Transaction journal including hook artifacts, reverse rollback, rollback failure reporting (§19.8) |
+| Old Save rules fire on mode switch | Update block and Skill description mode guards (§19.4) |
+| Legacy Save and all-mode managed block coexist and agent saves directly | Read-only detection, warning, all-mode preflight collision, rerun after manual migration (§19.6) |
+| Missed SSOT update | Recompare target/current-source SHA-256 at completion (§19.9) |
+| Hidden dry-run side effects | No write APIs including staging; filesystem snapshot test (§19.10, §19.13) |
+| Uncertain future agent installation layout | No adapter until official global paths and verification are established (§19.3) |
 
 ---
 
-## 参考文献
+<a id="参考文献"></a>
 
-- [sui-memory](https://zenn.dev/noprogllama/articles/7c24b2c2410213) — SQLite + FTS5 + Ruri v3 によるローカル長期記憶
-- [engram](https://zenn.dev/kimmaru/articles/3dbd92dea9ede8) — sui-memory の MCP サーバー化
-- [MAGMA](https://arxiv.org/html/2601.03236v1) — Multi-Graph based Agentic Memory Architecture
-- [MCP 仕様](https://modelcontextprotocol.io/) — Model Context Protocol
-- [CrewAI Memory](https://docs.crewai.com/en/concepts/memory) — 複合スコアリングの参照実装
-- AIエージェントの長期記憶と強化学習プラグイン開発 — コグニティブアーキテクチャ / 複合スコアリング / RL
-- [LayerX ccgate (Zenn)](https://zenn.dev/layerx/articles/20260428-ccgate) — Server-defined Prompts / Permission Hook 概念の基礎
-- [tak848/ccgate (GitHub)](https://github.com/tak848/ccgate) — ccgate 参照実装
+## References
+
+- [sui-memory](https://zenn.dev/noprogllama/articles/7c24b2c2410213) — Local long-term memory with SQLite, FTS5 and Ruri v3.
+- [engram](https://zenn.dev/kimmaru/articles/3dbd92dea9ede8) — MCP server implementation of sui-memory.
+- [MAGMA](https://arxiv.org/html/2601.03236v1) — Multi-Graph based Agentic Memory Architecture.
+- [MCP specification](https://modelcontextprotocol.io/) — Model Context Protocol.
+- [CrewAI Memory](https://docs.crewai.com/en/concepts/memory) — Composite scoring reference implementation.
+- AI agent long-term memory and reinforcement-learning plugin development — cognitive architecture, composite scoring and RL.
+- [LayerX ccgate (Zenn)](https://zenn.dev/layerx/articles/20260428-ccgate) — Basis for server-defined prompts and permission-hook concepts.
+- [tak848/ccgate (GitHub)](https://github.com/tak848/ccgate) — ccgate reference implementation.

@@ -1921,58 +1921,86 @@ from the active roadmap is not approval, rejection or implementation.
 
 ---
 
-## 17. Transactional Outbox Sync (非同期グラフ同期)
+<a id="17-transactional-outbox-sync-非同期グラフ同期"></a>
 
-### 17.1 目的とアプローチ
+## 17. Transactional Outbox Sync (asynchronous graph synchronization)
 
-ChronosGraph では、エージェントの応答レイテンシ向上と、Storage Layer (PostgreSQL/SQLite/Supabase) と Graph Layer (Neo4j) 間のトランザクション原子性（Atomicity）を保証するため、**Transactional Outbox Pattern** を採用する。
+<a id="171-目的とアプローチ"></a>
 
-`GRAPH_SYNC_MODE` 環境変数に `"async_outbox"` を指定した場合、Storage Layer への書き込みと同一トランザクション内で Outbox テーブル (`graph_sync_outbox`) にイベントを記録し、バックグラウンドの `OutboxWorker` が非同期に Neo4j へバルク同期する。
+### 17.1 Purpose and approach
 
-#### Config 拡張とバリデーション
+ChronosGraph adopts the Transactional Outbox Pattern to improve agent
+response latency and ensure atomicity of storage writes and their graph
+synchronization events across the Storage Layer (PostgreSQL/SQLite/Supabase)
+and Graph Layer (Neo4j).
 
-`Settings` クラス（`src/context_store/config.py`）に以下の設定が追加され、相関バリデーションが行われる。
+When GRAPH_SYNC_MODE is "async_outbox", record the event in graph_sync_outbox
+in the same transaction as the storage write. A background OutboxWorker
+then synchronizes events to Neo4j asynchronously in bulk. Graph convergence
+is asynchronous, not a distributed synchronous commit.
 
-- `graph_sync_mode`: グラフ同期モード (`"sync"` または `"async_outbox"`)。デフォルトは `"sync"`。
-- `outbox_poll_interval_seconds`: ポーリング間隔（デフォルト: 5.0秒）
-- `outbox_batch_size`: 1バッチの処理イベント数（デフォルト: 100）
-- `outbox_max_retries`: 最大リトライ回数（デフォルト: 10）
-- `outbox_backoff_base_seconds`: Exponential Backoff のベース待機秒数（デフォルト: 1.0秒）
-- `outbox_backoff_max_seconds`: Exponential Backoff の最大待機秒数（デフォルト: 60.0秒）
+<a id="config-拡張とバリデーション"></a>
 
-**相関バリデーションルール:**
-1. `graph_sync_mode == "async_outbox"` の場合、`graph_enabled == true` が必須。
-2. `storage_backend == "supabase"` かつ `graph_enabled == true` の場合、`graph_sync_mode == "async_outbox"` が必須（Supabase 環境では Neo4j Bolt プロトコルの直接接続をブロックするファイアウォール制約を回避するため）。
+#### Configuration and validation
 
-### 17.2 データモデル
+Settings (src/context_store/config.py) provides the following settings and
+cross-field validation:
 
-`graph_sync_outbox` テーブル構造:
+- graph_sync_mode: "sync" or "async_outbox"; default "sync".
+- outbox_poll_interval_seconds: polling interval (default 5.0 seconds).
+- outbox_batch_size: events per batch (default 100).
+- outbox_max_retries: maximum retry count (default 10).
+- outbox_backoff_base_seconds: exponential backoff base (default 1.0 seconds).
+- outbox_backoff_max_seconds: maximum backoff (default 60.0 seconds).
 
-| カラム | PostgreSQL / Supabase 型 | SQLite 型 | 説明 |
-|---|---|---|---|
-| `id` | UUID PK | TEXT PK | イベント一意識別子 |
-| `event_type` | VARCHAR(20) CHECK | TEXT CHECK | `SYNC_MEMORY` / `DELETE_MEMORY` |
-| `memory_id` | UUID | TEXT | 対象メモリ ID（外部キー制約は不適用） |
-| `payload` | JSONB DEFAULT '{}' | TEXT DEFAULT '{}' | `DELETE_MEMORY` 時のメタデータなど |
-| `status` | VARCHAR(20) DEFAULT 'PENDING' | TEXT DEFAULT 'PENDING' | `PENDING` / `PROCESSING` / `FAILED` |
-| `retry_count` | INT DEFAULT 0 | INTEGER DEFAULT 0 | リトライ回数 |
-| `next_retry_at` | TIMESTAMPTZ | TEXT (ISO8601) | 次回リトライ可能時刻（Backoff 永続化） |
-| `error_message` | TEXT NULL | TEXT NULL | 最後のエラーメッセージ |
-| `created_at` | TIMESTAMPTZ | TEXT (ISO8601) | 作成日時 |
-| `updated_at` | TIMESTAMPTZ | TEXT (ISO8601) | 最終更新日時 |
+**Cross-field validation:**
 
-**インデックス:**
-- `idx_outbox_status_retry`: `(status, next_retry_at ASC)` — ワーカーの PENDING フェッチ高速化用
-- `idx_outbox_memory_id`: `(memory_id)` — 運用/調査クエリ用
+1. graph_sync_mode == "async_outbox" requires graph_enabled == true.
+2. storage_backend == "supabase" with graph_enabled == true requires
+   graph_sync_mode == "async_outbox", to avoid the firewall constraints
+   on direct Neo4j Bolt connections in the Supabase design environment.
 
-#### 外部キー（FK）制約を適用しない理由
-`DELETE_MEMORY` イベント処理時に、すでに Storage 上のメモリは削除されている。FK制約があると `memories` 削除に伴い Outbox レコードもカスケード削除され、ワーカーが Neo4j 側のノード削除（`DETACH DELETE`）を実行できなくなるため、あえて FK 制約は適用しない。
+<a id="172-データモデル"></a>
 
-#### OutboxWriter / OutboxReader プロトコル
+### 17.2 Data model
 
-同期処理の結合度を下げるため、書き込み用および読み込み用のインターフェースを Protocol として定義する。
+graph_sync_outbox table:
 
-**OutboxWriter (`src/context_store/sync/outbox_writer.py`):**
+| Column | PostgreSQL / Supabase type | SQLite type | Description |
+| --- | --- | --- | --- |
+| `id` | UUID PK | TEXT PK | Unique event ID |
+| `event_type` | VARCHAR(20) CHECK | TEXT CHECK | SYNC_MEMORY / DELETE_MEMORY |
+| `memory_id` | UUID | TEXT | Target memory ID (no foreign key) |
+| `payload` | JSONB DEFAULT '{}' | TEXT DEFAULT '{}' | Metadata, e.g. for DELETE_MEMORY |
+| `status` | VARCHAR(20) DEFAULT 'PENDING' | TEXT DEFAULT 'PENDING' | PENDING / PROCESSING / FAILED |
+| `retry_count` | INT DEFAULT 0 | INTEGER DEFAULT 0 | Retry count |
+| `next_retry_at` | TIMESTAMPTZ | TEXT (ISO8601) | Next eligible retry time (persistent backoff) |
+| `error_message` | TEXT NULL | TEXT NULL | Last error message |
+| `created_at` | TIMESTAMPTZ | TEXT (ISO8601) | Creation time |
+| `updated_at` | TIMESTAMPTZ | TEXT (ISO8601) | Last update |
+
+**Indexes:**
+
+- idx_outbox_status_retry: (status, next_retry_at ASC), for efficient PENDING fetch.
+- idx_outbox_memory_id: (memory_id), for operational/investigation queries.
+
+<a id="外部キーfk制約を適用しない理由"></a>
+
+#### Why no foreign key constraint
+
+When processing DELETE_MEMORY, the storage memory has already been deleted.
+A foreign key could cascade-delete the outbox record with the memory and
+prevent the worker from performing Neo4j DETACH DELETE. Intentionally do
+not apply that foreign key.
+
+<a id="outboxwriter--outboxreader-プロトコル"></a>
+
+#### OutboxWriter / OutboxReader protocols
+
+Define write/read interfaces as Protocols to reduce synchronization coupling.
+
+**OutboxWriter (src/context_store/sync/outbox_writer.py):**
+
 ```python
 class OutboxWriter(Protocol):
     async def enqueue_sync(
@@ -1982,23 +2010,24 @@ class OutboxWriter(Protocol):
         event_type: str,
         payload: dict | None = None,
     ) -> None:
-        """Storage の同一トランザクション内で Outbox イベントをエンキューする"""
+        """Enqueue an outbox event in the same storage transaction."""
         ...
 ```
 
-**OutboxReader (`src/context_store/sync/outbox_reader.py`):**
+**OutboxReader (src/context_store/sync/outbox_reader.py):**
+
 ```python
 class OutboxReader(Protocol):
     async def fetch_pending(self, limit: int) -> list[OutboxEvent]:
-        """PENDING 状態のイベントを limit 件フェッチし、PROCESSING に遷移させる"""
+        """Fetch up to limit PENDING events and transition them to PROCESSING."""
         ...
 
     async def delete_completed(self, event_ids: list[str]) -> None:
-        """処理完了したイベントを物理削除する"""
+        """Physically delete completed events."""
         ...
 
     async def mark_failed(self, event_id: str, error_message: str) -> None:
-        """リトライ上限に達したイベントを FAILED 状態にし、エラーログを記録する"""
+        """Mark events that reached the retry limit FAILED and record the error."""
         ...
 
     async def reset_to_pending(
@@ -2008,11 +2037,11 @@ class OutboxReader(Protocol):
         next_retry_at: datetime,
         error_message: str,
     ) -> None:
-        """リトライ対象のイベントを PENDING に戻し、次回リトライ時刻と Backoff カウントを更新する"""
+        """Return a retryable event to PENDING and update retry time and backoff count."""
         ...
 
     async def fetch_all_actionable(self) -> list[OutboxEvent]:
-        """リカバリスクリプト向けに、PENDING / FAILED / PROCESSING の全イベントをフェッチする"""
+        """Fetch all PENDING / FAILED / PROCESSING events for recovery."""
         ...
 
     async def reset_stuck_processing(
@@ -2020,122 +2049,190 @@ class OutboxReader(Protocol):
         threshold_seconds: int = 300,
         max_retries: int = 10,
     ) -> int:
-        """スタックした PROCESSING イベントを検出し、リセットまたは FAILED 遷移を行う"""
+        """Detect stuck PROCESSING events and reset them or transition to FAILED."""
         ...
 ```
 
-### 17.3 状態の収束契約（Deduplication at Convergence）
-同一 `memory_id` に対する複数の `SYNC_MEMORY` イベントが Outbox に並存することを許容する。ワーカーはイベント処理時に Storage から**現時点の最新レコード**をバッチ取得し、Neo4j 側に `UNWIND + MERGE` することによって状態を収束させる。UNIQUE 制約 + UPSERT は PROCESSING との競合や FAILED の残骸との衝突による副作用があるため採用しない。
+<a id="173-状態の収束契約deduplication-at-convergence"></a>
 
-### 17.4 ワーカーの動作仕様と対障害性
+### 17.3 Convergence contract (Deduplication at Convergence)
 
-1. **フェッチとアトミックな状態遷移**:
-   - `OutboxReader.fetch_pending` により、`next_retry_at <= NOW()` である `PENDING` レコードを取得。
-   - 二重処理を防ぐため、フェッチと同時にステータスを `PROCESSING` に更新する（Postgres/Supabase は `FOR UPDATE SKIP LOCKED`、SQLite は `BEGIN IMMEDIATE` + ループ内 UPDATE を使用）。
-2. **バルク同期**:
-   - `SYNC_MEMORY` イベント: `StorageAdapter.get_memories_batch()` で最新メモリ状態を取得。存在しないものは "orphan"（孤児）として扱い同期せず Outbox から削除。存在するメモリを `GraphSyncService.bulk_merge_memories()` により Neo4j に一括 MERGE。
-   - `DELETE_MEMORY` イベント: `GraphSyncService.bulk_delete_nodes()` により Neo4j 側のノードを `DETACH DELETE`。
-   - 成功したイベントは `delete_completed()` により Outbox から物理削除。
-3. **Exponential Backoff**:
-   - Neo4j 接続失敗時、`min(base * (2^retry_count), max)` 秒のバックオフを計算し、`next_retry_at` に設定して status を `PENDING` に戻す。
-   - `retry_count` が上限（デフォルト: 10）を超過した場合は `FAILED` に移行。
-4. **クラッシュからのリカバリ**:
-   - ワーカー起動時、`reset_stuck_processing(threshold_seconds=300)` を実行し、`updated_at` が閾値を超えて `PROCESSING` のままスタックしているレコードを `PENDING`（リトライ回数上限を超えている場合は `FAILED`）に復旧させる。
+Allow multiple SYNC_MEMORY events for the same memory_id to coexist in the
+outbox. When processing, batch-fetch the current latest records from storage
+and converge Neo4j state with UNWIND + MERGE. Do not use UNIQUE + UPSERT:
+it can conflict with PROCESSING events or remaining FAILED records.
 
-#### 読み取りフォールバックとログ出力仕様
+<a id="174-ワーカーの動作仕様と対障害性"></a>
 
-`async_outbox` モードの特性上、メモリ保存からグラフ反映までに数秒の遅延（ラグ）が生じる。このラグの間、`RetrievalPipeline.search()` における `GraphTraversal` が空（0件）の結果を返した場合、システムは以下の INFO ログを出力して、VectorSearch + KeywordSearch の RRF 融合で結果を補完する。
+### 17.4 Worker behavior and resilience
+
+1. **Fetch and atomic transition:**
+   - Fetch PENDING records with next_retry_at <= NOW() using
+     OutboxReader.fetch_pending.
+   - Atomically mark them PROCESSING to prevent double processing:
+     FOR UPDATE SKIP LOCKED in PostgreSQL/Supabase; BEGIN IMMEDIATE and
+     UPDATE in a loop for SQLite.
+2. **Bulk synchronization:**
+   - SYNC_MEMORY: fetch the latest state via StorageAdapter.get_memories_batch().
+     Treat missing records as orphans; delete their events without synchronizing.
+     Bulk MERGE existing memories into Neo4j using
+     GraphSyncService.bulk_merge_memories().
+   - DELETE_MEMORY: DETACH DELETE nodes in Neo4j using
+     GraphSyncService.bulk_delete_nodes().
+   - Physically delete successful events via delete_completed().
+3. **Exponential backoff:**
+   - On Neo4j connection failure, compute min(base * (2^retry_count), max)
+     seconds, set next_retry_at and return to PENDING.
+   - Transition to FAILED if retry_count exceeds the limit (default 10).
+4. **Crash recovery:**
+   - At worker startup, invoke reset_stuck_processing(threshold_seconds=300).
+     Restore records left PROCESSING past the updated_at threshold to PENDING
+     (FAILED if the retry limit is exceeded).
+
+<a id="読み取りフォールバックとログ出力仕様"></a>
+
+#### Read fallback and logging
+
+In async_outbox mode, graph synchronization may lag memory saves by several
+seconds. If GraphTraversal returns zero results during RetrievalPipeline.search(),
+emit the following INFO log and compensate using vector and keyword RRF fusion:
 
 ```text
 Graph traversal returned empty results; outbox sync lag may be a factor.
 Falling back to vector+keyword fusion.
 ```
 
-### 17.5 Supabase 向け RPC 制御と DDL
+<a id="175-supabase-向け-rpc-制御と-ddl"></a>
 
-Supabase（PostgREST）を使用する場合、アプリケーションクライアントからトランザクションの直接制御（`BEGIN/COMMIT` などのアドホックなトランザクション境界）を行うことができない。そのため、データベースの原子性（Atomicity）を保証する以下のPL/pgSQL RPC関数を定義・利用する。
+### 17.5 Supabase RPC control and DDL
+
+With Supabase (PostgREST), the application client cannot directly control
+ad hoc transaction boundaries (BEGIN/COMMIT). Define and use these PL/pgSQL
+RPC functions to ensure database atomicity.
 
 #### RPC 1: `upsert_memory_with_outbox`
-- **目的**: メモリのインサート（衝突時は `UPDATE`）と、同一トランザクション内での `SYNC_MEMORY` イベントの Outbox 挿入をアトミックに実行する。
-- **引数**:
-  - `p_id` UUID, `p_content` TEXT, `p_memory_type` VARCHAR, `p_source_type` VARCHAR, `p_source_metadata` JSONB, `p_embedding` vector(768), `p_semantic_relevance` FLOAT, `p_importance_score` FLOAT, `p_tags` TEXT[], `p_project` TEXT, `p_content_hash` TEXT
-- **戻り値**: 挿入された `UUID`。
+
+- Purpose: atomically INSERT a memory (UPDATE on conflict) and INSERT the
+  SYNC_MEMORY outbox event in the same transaction.
+- Arguments: p_id UUID, p_content TEXT, p_memory_type VARCHAR,
+  p_source_type VARCHAR, p_source_metadata JSONB, p_embedding vector(768),
+  p_semantic_relevance FLOAT, p_importance_score FLOAT, p_tags TEXT[],
+  p_project TEXT, p_content_hash TEXT.
+- Returns: inserted UUID.
 
 #### RPC 2: `delete_memory_with_outbox`
-- **目的**: メモリレコードを削除し、削除したレコードのメタデータ（`memory_type`, `tags`, `project`）を payload に含む `DELETE_MEMORY` イベントを Outbox にアトミックに記録する。
-- **引数**: `p_memory_id` UUID
-- **戻り値**: 削除に成功したか（`BOOLEAN`）。
+
+- Purpose: atomically delete a memory and record a DELETE_MEMORY event
+  containing its metadata (memory_type, tags, project) in payload.
+- Argument: p_memory_id UUID.
+- Returns: deletion success (BOOLEAN).
 
 #### RPC 3: `fetch_pending_outbox`
-- **目的**: `PENDING` 状態のイベントを安全に一括フェッチしつつ、他ワーカーとの多重処理を避けるため、アトミックに `PROCESSING` に状態遷移させる。内部で `FOR UPDATE SKIP LOCKED` を含む `UPDATE ... RETURNING` クエリを使用する。
-- **引数**: `p_limit` INT
-- **戻り値**: 状態更新された `graph_sync_outbox` レコードのセット。
+
+- Purpose: safely bulk-fetch PENDING events while atomically transitioning
+  them to PROCESSING to prevent multiple workers processing the same events.
+  Use UPDATE ... RETURNING with FOR UPDATE SKIP LOCKED internally.
+- Argument: p_limit INT.
+- Returns: set of updated graph_sync_outbox records.
 
 #### RPC 4: `reset_stuck_processing_outbox`
-- **目的**: 起動時リカバリ用。一定時間 `PROCESSING` のまま更新がないスタックしたイベントを抽出し、リトライ上限超過なら `FAILED`、未満なら `retry_count` をインクリメントした上で `PENDING` にリセットする。
-- **引数**: `p_threshold_seconds` INT, `p_max_retries` INT
-- **戻り値**: 復旧処理したレコード件数（`INT`）。
 
-### 17.6 リカバリ・管理コマンドラインツール
+- Purpose: startup recovery. Find events left PROCESSING without updates
+  past a threshold; mark FAILED if over the retry limit, otherwise increment
+  retry_count and reset to PENDING.
+- Arguments: p_threshold_seconds INT, p_max_retries INT.
+- Returns: count of recovered records (INT).
 
-データベースと Neo4j Aura の不整合を手動で解消・修復するため、以下の管理コマンドラインツールを配置する。
+<a id="176-リカバリ管理コマンドラインツール"></a>
 
-- **ファイル**: `scripts/sync_storage_to_neo4j.py`
-- **インターフェース**:
+### 17.6 Recovery and administration CLI
+
+Provide a management CLI to repair inconsistencies between the database
+and Neo4j Aura.
+
+- File: scripts/sync_storage_to_neo4j.py
+- Interface:
+
   ```bash
   uv run python scripts/sync_storage_to_neo4j.py [--full | --catchup] [--chunk-size N] [--dry-run] [--yes]
   ```
-- **実行モード**:
-  - `--full`: Storage Layer に存在するすべてのメモリ・関係性情報をフルスキャンし、Neo4j 側に一括再構築（UNWIND + MERGE）する。メモリ枯渇・タイムアウト防止のため、`--chunk-size`（デフォルト 1000）でページネーションを行う。
-  - `--catchup`: `OutboxWorker` がポーリングするのと同じロジックで、Outbox 内のすべての未完了イベント（`PENDING`/`FAILED`、およびスタックしている `PROCESSING` イベント）を1回限り同期実行し、残存イベントを回収・クリーンアップする。
-  - `--dry-run`: 実際に Neo4j や Outbox に変更を適用せず、同期対象となる件数のみを出力する。
 
-#### `--full` モードの制約とダウンタイム
+- Modes:
+  - --full: scan all memories and relationships from storage and rebuild
+    Neo4j in bulk (UNWIND + MERGE). Paginate using --chunk-size (default
+    1000) to prevent exhaustion and timeouts.
+  - --catchup: process all unfinished outbox events once using OutboxWorker
+    polling logic, including PENDING/FAILED and stuck PROCESSING, and clean
+    up remaining events.
+  - --dry-run: output counts only, without changes to Neo4j or outbox.
 
-`--full` モードは `MATCH (m:Memory) DETACH DELETE m` で Neo4j 側の全ノードをパージしてから再構築するため、実行中は一時的にグラフ検索が空の結果を返す状態が発生する。これに伴い、以下の運用制約を厳守すること。
+<a id="--full-モードの制約とダウンタイム"></a>
 
-- **通常運用中の実行禁止**: データ破損からの復旧やスキーマ変更など、メンテナンス窓口内での実行を必須とする。
-- **事前承認プロンプト**: `--dry-run` で事前に処理件数を確認した上で実行する。`--yes`（非対話フラグ）が指定されていない場合は、オペレータに確認プロンプトを提示して承認を得ること。
-- **実行ログ記録**: 処理の開始時刻、終了時刻、処理件数を必ず `INFO` レベルのログに残すこと。
-- **差分再同期の将来計画**: ダウンタイムのない再同期（Storage と Neo4j の ID 集合の差分を取り、差分のみを MERGE/DELETE する機能）として、将来的に `--reconcile` モードの追加を検討する（本リリースには含まない）。
+#### Constraints and downtime of --full
 
-### 17.7 マイグレーションベースラインへの統合
+--full purges all Neo4j Memory nodes with MATCH (m:Memory) DETACH DELETE m
+before rebuilding, so graph queries may temporarily return empty results.
 
-SQLite および PostgreSQL でマイグレーションを適用する `MigrationRunner`（`src/context_store/storage/migrations/runner.py`）において、既存のデータベースに Outbox テーブルを適用するために、ベースライン要件マッピングに `0003` を追加している。
+- Prohibited during normal operations: run only in a maintenance window,
+  for example for recovery from corruption or schema changes.
+- Prior approval: confirm counts with --dry-run before running. Unless
+  --yes (noninteractive) is specified, prompt the operator for approval.
+- Log start time, end time and processed count at INFO.
+- Future candidate: --reconcile for zero-downtime differential synchronization
+  (compare storage and Neo4j ID sets, MERGE/DELETE differences only); not
+  part of the original release scope.
+
+<a id="177-マイグレーションベースラインへの統合"></a>
+
+### 17.7 Migration baseline integration
+
+MigrationRunner (src/context_store/storage/migrations/runner.py) applies
+SQLite/PostgreSQL migrations. Its baseline requirement mapping includes 0003
+for adding outbox to existing databases:
 
 ```python
 "0003": ["graph_sync_outbox"]
 ```
 
-これによって、移行前の既存 DB は安全にスキップされつつ、テーブルが存在しない場合は `0003_graph_sync_outbox.sql` が自動的に適用される。
+Existing DBs with the baseline already present are safely skipped; otherwise
+0003_graph_sync_outbox.sql is applied automatically.
 
 ---
 
-## 18. 開発・テストサンドボックス (OpenSandbox)
+<a id="18-開発テストサンドボックス-opensandbox"></a>
 
-> **実装状態**: 実装済み（Phase 1 & 2 完了、2026-06-07）
+## 18. Development and test sandbox (OpenSandbox)
 
-### 18.1 概要
+> Implementation status: implemented (Phases 1 and 2 completed 2026-06-07).
 
-[OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) を導入し、AIエージェント（Gemini / OpenCode 等）がテスト・静的解析を実行する際に、セキュアで使い捨て（Ephemeral）なサンドボックス環境を利用できるようにする。テスト・Lint は人間の Devcontainer 内では実行せず、必ず OpenSandbox 上で実行する。
+<a id="181-概要"></a>
 
-| 項目 | 内容 |
-|---|---|
-| フェーズ1 | 静的解析（ruff / mypy / tsc / eslint）と DB 非依存の単体テストを `lite` サンドボックスで実行 |
-| フェーズ2 | 結合テスト（Postgres / Neo4j / Redis 依存）を `integration` サンドボックスから Devcontainer の DB サービスへ接続して実行 |
-| スコープ外 | Phase 3（E2E / Heavy Dockerfile / Headless Chrome）、MCP Gateway へのサンドボックスツール統合、Kubernetes ランタイム、CI/CD パイプライン統合 |
+### 18.1 Overview
 
-**設計判断:**
+[OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) provides
+secure ephemeral environments for AI agents (Gemini, OpenCode, etc.) running
+tests and static analysis. For agent execution under this sandbox contract,
+run tests/lint in OpenSandbox, not the human developer's Devcontainer.
 
-| 決定事項 | 選択 | 理由 |
-|---|---|---|
-| アプローチ | 薄いラッパースクリプト + 宣言的プロファイル | シンプル・段階的拡張が可能 |
-| Python | 3.12 | `pyproject.toml` の `requires-python = ">=3.12"` に準拠 |
-| フロントエンド PM | pnpm | npm → pnpm 移行を含む |
-| ランタイム | Docker（ローカル） | Kubernetes は将来スコープ |
-| 利用者 | AIエージェント | OpenSandbox Python SDK 経由でプログラマティックに操作 |
+| Item | Scope |
+| --- | --- |
+| Phase 1 | Static analysis (ruff / mypy / tsc / eslint) and DB-independent unit tests in lite sandbox |
+| Phase 2 | Integration tests (Postgres / Neo4j / Redis) in integration sandbox connecting to Devcontainer DB services |
+| Out of scope | Phase 3 (E2E / heavy Dockerfile / headless Chrome), MCP Gateway sandbox tool integration, Kubernetes runtime, CI/CD pipeline integration |
 
-### 18.2 実行フロー
+**Design decisions:**
+
+| Decision | Choice | Rationale |
+| --- | --- | --- |
+| Approach | Thin wrapper + declarative profiles | Simple incremental extension |
+| Python | 3.12 | pyproject.toml requires-python = ">=3.12" |
+| Frontend package manager | pnpm | Includes npm-to-pnpm migration |
+| Runtime | Local Docker | Kubernetes future scope |
+| User | AI agent | Programmatic control via OpenSandbox Python SDK |
+
+<a id="182-実行フロー"></a>
+
+### 18.2 Execution flow
 
 ```text
 (Host) AI Agent
@@ -2145,24 +2242,26 @@ SQLite および PostgreSQL でマイグレーションを適用する `Migratio
                  └─ Lite Pool (warm standby): python:3.12 + uv + pnpm
 ```
 
-1. AIエージェントが lint / テスト実行を指示する
-2. `sandbox_runner.py` がコマンド文字列からプロファイルを判定（lite / integration）
-3. SDK で Lite Pool からサンドボックスを取得（または新規作成）
-4. 依存インストール（`uv sync` / `pnpm install`）後にコマンドを実行
-5. 標準出力 / 標準エラーをホストへ転送し、終了コードを伝播（None → 1 のフェイルセーフ）
-6. サンドボックスを破棄（Stateless 原則）
+1. AI agent requests lint or test execution.
+2. sandbox_runner.py determines profile (lite/integration) from command.
+3. SDK acquires sandbox from Lite Pool or creates one.
+4. Install dependencies (uv sync / pnpm install) and execute.
+5. Forward stdout/stderr to host and propagate exit status (None → 1 fail-safe).
+6. Destroy sandbox (stateless principle).
 
-### 18.3 プロファイルルーティング
+<a id="183-プロファイルルーティング"></a>
 
-`scripts/sandbox_runner.py` の `resolve_profile()` がコマンド文字列からプロファイルを自動選択する。
+### 18.3 Profile routing
 
-| Task | Profile | DB 接続 | Egress |
-|---|---|---|---|
-| `ruff` / `mypy` / `tsc` / `eslint` | `lite` | なし | pypi.org, npmjs.org |
-| `pytest tests/unit/` | `lite` | In-memory SQLite | pypi.org |
-| `pytest tests/integration/` | `integration` | Postgres / Neo4j / Redis | pypi.org + DB ホスト |
+resolve_profile() in scripts/sandbox_runner.py selects profile from command.
 
-ルーティング規則（先頭一致優先、未一致時は `lite`。`--profile` 明示指定は正規表現より優先）:
+| Task | Profile | DB connection | Egress |
+| --- | --- | --- | --- |
+| ruff / mypy / tsc / eslint | lite | None | pypi.org, npmjs.org |
+| pytest tests/unit/ | lite | In-memory SQLite | pypi.org |
+| pytest tests/integration/ | integration | Postgres / Neo4j / Redis | pypi.org + DB host |
+
+First match wins; no match defaults to lite. Explicit --profile overrides regex.
 
 ```python
 ROUTING_RULES = [
@@ -2174,77 +2273,102 @@ ROUTING_RULES = [
 DEFAULT_PROFILE = "lite"
 ```
 
-### 18.4 サンドボックスインフラ
+<a id="184-サンドボックスインフラ"></a>
 
-| ファイル | 役割 |
-|---|---|
-| `.devcontainer/opensandbox/lite.Dockerfile` | Lite イメージ定義 |
-| `.devcontainer/opensandbox/sandbox.yaml` | プロファイル定義（lite / integration） |
-| `docker-compose.yml` の `opensandbox` サービス | OpenSandbox サーバー（`sandbox` プロファイル） |
+### 18.4 Sandbox infrastructure
 
-**Lite イメージ（`lite.Dockerfile`）の要点:**
+| File | Role |
+| --- | --- |
+| .devcontainer/opensandbox/lite.Dockerfile | Lite image |
+| .devcontainer/opensandbox/sandbox.yaml | lite/integration profile definitions |
+| docker-compose.yml opensandbox service | OpenSandbox server (sandbox profile) |
 
-- ベース: `python:3.12-slim` + マルチステージ `node:22.11.0-slim`（`curl | bash` を排除）
-- バージョン固定: `uv 0.5.0`、Node.js 22 LTS、`pnpm 9.15.4`（corepack 経由）
-- ビルドツール非搭載（`build-essential` / `git` / `gcc` なし）
-- 非 root ユーザー `sandbox`（UID 1000）
-- venv: `UV_PROJECT_ENVIRONMENT=/tmp/.venv`（Ephemeral、権限問題を回避）
-- `USER sandbox` 切替の前後で `uv / uvx / node / npm / pnpm` のバージョン検証を二重実行
+**Lite image (lite.Dockerfile):**
 
-**`sandbox.yaml` プロファイル定義の要点:**
+- Base python:3.12-slim and multistage node:22.11.0-slim (no curl-piped-to-bash).
+- Pin uv 0.5.0, Node.js 22 LTS, pnpm 9.15.4 (via corepack).
+- No build-essential, git or gcc.
+- Non-root sandbox user (UID 1000).
+- venv: UV_PROJECT_ENVIRONMENT=/tmp/.venv (ephemeral, avoids permission issues).
+- Verify uv / uvx / node / npm / pnpm versions both before and after USER sandbox.
 
-- `lite`: リソース上限 `cpu: 2` / `memory: 2Gi`、`timeout: 300`（5 分でサーバーが強制回収）、プール設定 `min_ready: 1` / `max_instances: 3` / `idle_timeout: 600`、egress 許可 `pypi.org` / `files.pythonhosted.org` / `registry.npmjs.org`
-- `integration`: `lite` を継承（`extends: lite`。コンテナイメージも `lite` を再利用する）。egress に DB ホスト（既定 `host.docker.internal`）を追加し、`POSTGRES_*` / `NEO4J_USER` / `NEO4J_PASSWORD` / `REDIS_URL` を環境変数として定義
-- NEO4J は本体 Settings（`src/context_store/config.py`）が `NEO4J_USER` / `NEO4J_PASSWORD` を個別に読むため、結合形式の `NEO4J_AUTH` ではなく分割して渡す
-- フォールバック既定値（`dev_password` 等）はローカル開発専用。CI / 本番環境では `TEST_DB_PASSWORD` 等を必ずオーバーライドする
+**sandbox.yaml profiles:**
 
-**docker-compose `opensandbox` サービス:**
+- lite: cpu: 2, memory: 2Gi, timeout: 300 (server reclaims after 5 minutes),
+  pool min_ready: 1, max_instances: 3, idle_timeout: 600, egress allow
+  pypi.org / files.pythonhosted.org / registry.npmjs.org.
+- integration: extends lite, reuses lite image, adds DB host to egress
+  (default host.docker.internal) and POSTGRES_*, NEO4J_USER, NEO4J_PASSWORD,
+  REDIS_URL environment variables.
+- Pass NEO4J_USER and NEO4J_PASSWORD separately rather than combined
+  NEO4J_AUTH because Settings reads separate variables.
+- Fallback defaults such as dev_password are local-development only.
+  Override TEST_DB_PASSWORD and similar variables in CI/production.
 
-- `image: opensandbox/opensandbox-server:latest`、`profiles: [sandbox]`（`docker compose --profile sandbox up opensandbox` が必要）
-- `/var/run/docker.sock` をマウント（DinD によるコンテナ管理）
-- `127.0.0.1:8090:8080` バインド（ローカルアクセスのみ）
+**docker-compose opensandbox service:**
 
-> **二重定義の注意（sandbox.yaml ⇔ sandbox_runner.py）**: `sandbox_runner.py` は egress ルールと DB 環境変数を SDK パラメータ（`build_network_policy()` / `build_profile_env()`）として直接渡し、`SandboxSync.create()` 時にサーバー側プロファイルを実行時オーバーライドする。`sandbox.yaml` の値は直接 API 利用や手動 `docker compose` 起動時のサーバー側デフォルトとして機能する。DB 接続・egress 設定を変更する際は `sandbox.yaml` と `sandbox_runner.py` の両方を更新して同期を保つこと。
+- image: opensandbox/opensandbox-server:latest, profiles: [sandbox]
+  (docker compose --profile sandbox up opensandbox required).
+- Mount /var/run/docker.sock for Docker container management.
+- Bind 127.0.0.1:8090:8080, local access only.
 
-### 18.5 サンドボックスランナー (`scripts/sandbox_runner.py`)
+> **Two definitions (sandbox.yaml and sandbox_runner.py):** The runner passes
+> egress rules and DB variables directly as SDK parameters
+> (build_network_policy() / build_profile_env()), overriding the server profile
+> at SandboxSync.create(). sandbox.yaml provides server defaults for direct
+> API/manual Compose use. Keep both synchronized when changing DB/egress settings.
 
-Gateway 実装に依存しない ChronosGraph 用スタンドアロンスクリプト。プロファイル自動選択・依存インストール・コマンド実行・破棄のライフサイクルを一元管理する。
+<a id="185-サンドボックスランナー-scriptssandbox_runnerpy"></a>
+
+### 18.5 Sandbox runner (scripts/sandbox_runner.py)
+
+Standalone ChronosGraph script independent of gateway implementation.
+Manages profile selection, dependency installation, execution and destruction.
 
 ```bash
-# プロファイル自動判定
-python scripts/sandbox_runner.py -- uv run ruff check src/ tests/
-python scripts/sandbox_runner.py -- uv run pytest tests/unit/ -v
-python scripts/sandbox_runner.py -- uv run pytest tests/integration/ -v
+# Automatic profile selection
+uv run python scripts/sandbox_runner.py -- uv run ruff check src/ tests/
+uv run python scripts/sandbox_runner.py -- uv run pytest tests/unit/ -v
+uv run python scripts/sandbox_runner.py -- uv run pytest tests/integration/ -v
 
-# 明示指定
-python scripts/sandbox_runner.py --profile integration -- uv run pytest tests/integration/ -v
+# Explicit profile
+uv run python scripts/sandbox_runner.py --profile integration -- uv run pytest tests/integration/ -v
 
-# フロントエンド
-python scripts/sandbox_runner.py -- bash -c "cd frontend && pnpm install && pnpm lint"
+# Frontend
+uv run python scripts/sandbox_runner.py -- bash -c "cd frontend && pnpm install && pnpm lint"
 ```
 
-**主要関数:**
+**Key functions:**
 
-| 関数 | 役割 |
-|---|---|
-| `resolve_profile()` | `--profile` 明示 > `ROUTING_RULES` 正規表現 > `lite` の順でプロファイル決定 |
-| `normalize_command()` | bare ツール（`ruff` / `mypy` / `pytest`）を `uv run` 前置で仮想環境解決 |
-| `install_dependencies()` | コマンドに応じ `uv sync --frozen --all-extras` / `pnpm install --frozen-lockfile` を実行。失敗時は `RuntimeError` |
-| `build_profile_env()` | `OPENSANDBOX=1` を常時設定。`integration` 時は DB 接続環境変数を追加し `_validate_db_host_consistency()` を実行 |
-| `build_network_policy()` | egress allowlist を構築。`integration` 時は DB ホストを追加 |
-| `_validate_db_host_consistency()` | `integration` の全 DB ホスト（Postgres / Neo4j / Redis）が単一ホストを指すことを検証。不一致時は `ValueError` |
-| `setup_sandbox()` | プール枯渇時に指数バックオフで最大 2 回リトライしてサンドボックス取得 |
-| `execute_in_sandbox()` | `RunCommandOpts(envs={"OPENSANDBOX": "1"})` でコマンド実行・出力転送・終了コード伝播 |
-| `teardown_sandbox()` | `sandbox.kill()` で破棄（失敗してもエラーを握りつぶす） |
+| Function | Role |
+| --- | --- |
+| resolve_profile() | Explicit --profile > ROUTING_RULES regex > lite |
+| normalize_command() | Prefix bare ruff/mypy/pytest with uv run to resolve venv |
+| install_dependencies() | Run uv sync --frozen --all-extras / pnpm install --frozen-lockfile according to command; RuntimeError on failure |
+| build_profile_env() | Always set OPENSANDBOX=1; add DB variables for integration and call _validate_db_host_consistency() |
+| build_network_policy() | Egress allowlist, add DB host for integration |
+| _validate_db_host_consistency() | All integration DB hosts (Postgres/Neo4j/Redis) must be one host; ValueError otherwise |
+| setup_sandbox() | On pool exhaustion retry acquisition up to 2 times with exponential backoff |
+| execute_in_sandbox() | Execute using RunCommandOpts(envs={"OPENSANDBOX": "1"}), forward output and exit code |
+| teardown_sandbox() | Destroy with sandbox.kill(); handle destruction failure |
 
-**OPENSANDBOX=1 の二重設定（belt-and-suspenders）**: ランナーは全実行（lite / integration 両方）で `OPENSANDBOX=1` を保証する。設定箇所は 2 点 — (1) コンテナ生成時 `build_profile_env()` → `SandboxSync.create(env=...)`、(2) コマンド実行時 `RunCommandOpts(envs=...)`。これによりコンテナの entrypoint の環境変数継承方法に依存せず、Phase 2 のテストフック（§18.6）が確実に発火する。
+**Double OPENSANDBOX=1 setting (belt-and-suspenders):** Guarantee the variable
+for lite and integration in both container creation
+(build_profile_env() → SandboxSync.create(env=...)) and command execution
+(RunCommandOpts(envs=...)), independent of entrypoint environment inheritance,
+so Phase 2 test hooks (§18.6) run.
 
-**エラーハンドリング**: プール枯渇は指数バックオフ（最大 2 回）／タイムアウトは `sandbox.yaml` の `timeout: 300`（5 分でサーバーが強制回収）／`SIGTERM`・`SIGINT` で `teardown_sandbox` 実行／`finally` で破棄を保証。
+**Error handling:** Pool exhaustion uses exponential backoff (up to 2 retries).
+Timeout is sandbox.yaml timeout: 300 (server reclaims after 5 minutes).
+SIGTERM/SIGINT invokes teardown_sandbox; finally guarantees destruction.
 
-### 18.6 Phase 2: 結合テストの標準化
+<a id="186-phase-2-結合テストの標準化"></a>
 
-**SQLite 一時パス切替（`tests/conftest.py`）:**
-`_sandbox_aware_sqlite`（autouse fixture）が `OPENSANDBOX=1` のときのみ `SQLITE_DB_PATH` を一時ディレクトリへ切り替える。
+### 18.6 Phase 2: Integration test standardization
+
+**Temporary SQLite path (tests/conftest.py):**
+_sandbox_aware_sqlite autouse fixture sets SQLITE_DB_PATH to a temporary
+directory only when OPENSANDBOX=1.
 
 ```python
 @pytest.fixture(autouse=True)
@@ -2253,57 +2377,78 @@ def _sandbox_aware_sqlite(tmp_path, monkeypatch, sandbox_aware_sqlite_env):
         monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "test.db"))
 ```
 
-- SQLite バックエンドは記憶・内部グラフを単一ファイル（`Settings.sqlite_db_path`）に保存するため、`SQLITE_DB_PATH` のみ設定する（`SQLITE_GRAPH_PATH` は存在せず no-op のため設定しない）。
-- `tests/unit/conftest.py::clean_env` は `OPENSANDBOX=1` のとき `sqlite_db_path` の削除をスキップし、autouse fixture の実行順序に依存せずパス切替が保持される。
+- SQLite stores memories and internal graph in one file (Settings.sqlite_db_path);
+  set only SQLITE_DB_PATH. SQLITE_GRAPH_PATH does not exist and would be a no-op.
+- tests/unit/conftest.py::clean_env skips removing sqlite_db_path when
+  OPENSANDBOX=1, preserving path isolation regardless of autouse fixture order.
 
-**DB 接続（`integration` プロファイル）:**
-サンドボックスは `host.docker.internal`（Docker ブリッジゲートウェイ）経由で Devcontainer の DB へ接続する。Devcontainer 側は既にホストへポート公開済み（Postgres `5435:5432` / Neo4j `7474`,`7687` / Redis `6379`）。`build_profile_env()` が `POSTGRES_*` / `NEO4J_*` / `REDIS_URL` を設定し、`Settings`（`env_prefix=""`）が直接読み取る。
+**DB connections (integration):**
+Sandbox connects to Devcontainer DBs through host.docker.internal (Docker
+bridge gateway). Devcontainer already exposes host ports: Postgres 5435:5432,
+Neo4j 7474 and 7687, Redis 6379. build_profile_env() sets POSTGRES_*,
+NEO4J_* and REDIS_URL, which Settings (env_prefix="") reads directly.
 
-**テスト DB 分離（`docker/postgres/`）:**
-開発 DB（`context_store`）の汚染を防ぐため、テスト専用 DB `context_store_test` を用意する。静的 SQL（`init.sql`）は `TEST_DB_NAME` 環境変数を読めないため、`init.sql` は拡張作成のみに留め、DB 作成 + スキーマ適用は `docker/postgres/zz-apply-schema.sh`（`zz-` 接頭辞で初期化時に最後に実行）へ委譲する。
+**Test DB isolation (docker/postgres/):**
+Use context_store_test to avoid contaminating development context_store.
+Static init.sql cannot read TEST_DB_NAME; it only creates extensions.
+Delegate DB creation and schema application to docker/postgres/zz-apply-schema.sh
+(the zz- prefix makes it run last during initialization).
 
 ```bash
-# zz-apply-schema.sh（抜粋）
+# Excerpt from zz-apply-schema.sh
 apply_schema "${POSTGRES_DB:-context_store}"
 ensure_database "${TEST_DB_NAME:-context_store_test}"   # CREATE DATABASE + GRANT
 apply_schema "${TEST_DB_NAME:-context_store_test}"
 ```
 
-- Neo4j: Community Edition の単一 DB のため、テストの setup/teardown でクリーンアップ（既存パターン）。
-- Redis: `SELECT 1`（DB 番号 1）で開発データ（DB 番号 0）から分離。
+- Neo4j: Community Edition uses a single DB; clean up in test setup/teardown.
+- Redis: SELECT 1 (DB 1) isolates tests from development DB 0.
 
-**Egress 制御（`integration`）:** `pypi.org` / `files.pythonhosted.org` / `host.docker.internal` のみ許可し、それ以外の外向き通信はすべてブロックする。
+**Integration egress:** Allow only pypi.org, files.pythonhosted.org and
+host.docker.internal; block other outbound traffic.
 
-### 18.7 pnpm 移行
+<a id="187-pnpm-移行"></a>
 
-フロントエンドのパッケージマネージャを npm から pnpm へ移行済み:
+### 18.7 pnpm migration
 
-- `frontend/package-lock.json` を削除し `frontend/pnpm-lock.yaml` を生成（`pnpm import`）
-- `frontend/.npmrc` に `shamefully-hoist=true`（React / Vite 互換性）
-- `frontend/playwright.config.ts` の `command: 'npm run dev'` → `'pnpm dev'`
-- `package.json` の scripts は変更不要（pnpm は npm scripts をネイティブ実行）
+Frontend package manager migrated from npm to pnpm:
 
-### 18.8 制約
+- Removed frontend/package-lock.json and generated frontend/pnpm-lock.yaml
+  with pnpm import.
+- frontend/.npmrc sets shamefully-hoist=true for React/Vite compatibility.
+- frontend/playwright.config.ts command changed from 'npm run dev' to 'pnpm dev'.
+- No package.json script changes needed because pnpm runs npm scripts natively.
 
-1. **実行隔離**: テスト・Lint は人間の Devcontainer 内で実行しない。常に OpenSandbox を使用する。
-2. **依存管理**: バックエンドは `uv` 専用（`pip` は使わない）。フロントエンドは `pnpm`。
-3. **Statelessness**: Lite コンテナは状態を持たない。破棄は `finally` + シグナルハンドラ + サーバータイムアウトで保証する。
-4. **依存の分離**: ChronosGraph は ChronosGate に依存しない。ランナーは `scripts/` 配下のスタンドアロンスクリプト。
-5. **Docker socket セキュリティ**: `/var/run/docker.sock` マウントは Docker API への完全アクセスを許可しホスト権限昇格リスクがあるため、`sandbox` プロファイル + `127.0.0.1` バインドに限定する。ローカル開発専用で、本番・共有環境では有効化しない。
-6. **単一 DB ホスト**: 結合テストの全 DB サービス（Postgres / Neo4j / Redis）は単一ホスト（既定 `host.docker.internal`）経由で到達可能であること。複数ホストへ分割する場合は `sandbox.yaml` の `egress.allow` 更新が必要（§18.6）。
+<a id="188-制約"></a>
 
-**関連ファイル一覧:**
+### 18.8 Constraints
 
-| ファイル | 役割 |
-|---|---|
-| `.devcontainer/opensandbox/lite.Dockerfile` | Lite サンドボックスイメージ |
-| `.devcontainer/opensandbox/sandbox.yaml` | プロファイル定義（lite / integration） |
-| `docker-compose.yml`（`opensandbox` サービス） | OpenSandbox サーバー（sandbox profile） |
-| `docker/postgres/init.sql` / `zz-apply-schema.sh` | テスト DB `context_store_test` 作成 |
-| `scripts/sandbox_runner.py` | サンドボックスランナー（ルーティング + ライフサイクル） |
-| `tests/conftest.py` / `tests/unit/conftest.py` | `OPENSANDBOX` 対応 SQLite パス切替 |
-| `tests/unit/test_sandbox_runner.py` / `test_conftest_sandbox.py` | ユニットテスト |
-| `pyproject.toml` | `opensandbox>=0.1.0`（dev 依存） |
+1. Execution isolation: do not run agent tests/lint in the human Devcontainer;
+   use OpenSandbox.
+2. Dependencies: backend uv only (not pip); frontend pnpm.
+3. Statelessness: Lite containers hold no state; finally, signal handlers and
+   server timeout ensure destruction.
+4. Dependency separation: ChronosGraph does not depend on ChronosGate.
+   Runner is standalone under scripts/.
+5. Docker socket security: /var/run/docker.sock grants full Docker API access
+   and risks host privilege escalation. Restrict to sandbox profile and
+   127.0.0.1 binding; local development only, never production/shared environments.
+6. Single DB host: all integration DB services must be reachable through one
+   host (default host.docker.internal). Splitting hosts requires updating
+   sandbox.yaml egress.allow (§18.6) and the matching runner policy.
+
+**Related files:**
+
+| File | Role |
+| --- | --- |
+| .devcontainer/opensandbox/lite.Dockerfile | Lite sandbox image |
+| .devcontainer/opensandbox/sandbox.yaml | lite/integration profiles |
+| docker-compose.yml (opensandbox service) | OpenSandbox server (sandbox profile) |
+| docker/postgres/init.sql / zz-apply-schema.sh | Create context_store_test |
+| scripts/sandbox_runner.py | Runner routing and lifecycle |
+| tests/conftest.py / tests/unit/conftest.py | OPENSANDBOX-aware SQLite path |
+| tests/unit/test_sandbox_runner.py / test_conftest_sandbox.py | Unit tests |
+| pyproject.toml | opensandbox>=0.1.0 (dev dependency) |
 
 ---
 

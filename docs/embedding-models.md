@@ -1,8 +1,14 @@
 # Embedding Models Guide
 
+[日本語](embedding-models.ja.md)
+
 ChronosGraph uses **`cl-nagoya/ruri-v3-310m`** as its default local embedding
 model. This document explains why it was chosen and lists alternatives you can
 switch to based on your environment.
+
+This guide describes local stdio model selection. Remote requires a pinned offline
+model directory and manifest, not a mutable model name or external API.
+See [Remote MCP](remote-mcp.md#3-build-and-run).
 
 ---
 

@@ -7,6 +7,7 @@
 ---
 
 [![CI](https://github.com/yohi/chronos-graph/actions/workflows/ci.yml/badge.svg)](https://github.com/yohi/chronos-graph/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yohi/chronos-graph)](https://github.com/yohi/chronos-graph/releases/latest)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -20,20 +21,10 @@ vectors, tracking how memories evolve across **episodic** (experiences),
 importance scoring keep storage from growing indefinitely while preserving
 useful knowledge.
 
-> [!NOTE]
->
-> Current implementation caveats:
->
-> - `memory_search` accepts a `memory_type` filter for API compatibility, but
->   the filter is not yet applied to results.
->
-> - `memory_search_graph` accepts `edge_types` and `depth`, but these take the
->   standard hybrid-search path; a dedicated graph traversal path is not yet
->   implemented.
->
-> - Project names passed to `memory_save` / `memory_search` are normalized
->   automatically (trim, lowercase, basename). A value of `.` is replaced by the
->   current git repository root name. No filesystem access is performed.
+> [!IMPORTANT]
+> v3.3.0 introduces an opt-in authenticated Remote MCP pilot (`context-store-remote`) alongside the default local stdio server (`context-store`).
+> Remote is a bounded private save/search service, not a general multi-tenant or production deployment guarantee.
+> See [Remote MCP](docs/remote-mcp.md) for constraints and evidence; existing stdio filter limitations are in [SPEC.md](SPEC.md) §7.
 
 ---
 
@@ -42,6 +33,7 @@ useful knowledge.
 | I want to... | Start here |
 | --- | --- |
 | Use ChronosGraph as an MCP memory server | [Quick Start](#quick-start) |
+| Host or connect to a remote MCP service | [Remote MCP](docs/remote-mcp.md) |
 | Configure an AI agent to use it | [Agent Setup Protocol](docs/agent-setup-protocol.md) or [AGENTS.md](AGENTS.md) |
 | Set up the repo for local development | [Development](#development) |
 | See all configuration options | [Configuration Reference](docs/configuration.md) |
@@ -89,16 +81,11 @@ For a production setup, replace `<full-commit-sha>` with the full commit SHA
 published for the release and verify the corresponding source archive checksum
 before registering the configuration. See the [Agent Setup Protocol](docs/agent-setup-protocol.md).
 
-### Development checkout
-
-For development, use a verified local checkout and the Agent Setup Protocol.
-Do not put a mutable branch or tag directly in a client configuration; use a
-full commit SHA and verify the source archive checksum for remote execution.
-
-> 💡 **Environment variables**: This Quick Start is the minimal configuration
-> for the long-term memory MCP server (`context-store`). Claude Desktop does
-> not expand `${VAR}` inside its JSON config; use a wrapper script that exports
-> variables before launching Claude when you need to pass secrets.
+Reload the client and verify MCP initialization, then save and retrieve a synthetic
+test memory as shown in [Usage](#usage). Initial local-model use may require a
+model download. This launches local stdio, not a managed HTTP endpoint.
+Claude Desktop does not expand `${VAR}` in JSON; see [Configuration](docs/configuration.md)
+for secret handling.
 
 ---
 
@@ -114,8 +101,7 @@ full commit SHA and verify the source archive checksum for remote execution.
 - **Lightweight mode** — SQLite + `sqlite-vec` with zero external services.
 - **Scalable backends** — PostgreSQL + Neo4j + Redis, plus Supabase Data API
   over HTTPS (Supabase + Neo4j Aura require `async_outbox` mode).
-- **RL extension points** — `ActionLogger`, `RewardSignal`, `PolicyHook`
-  interfaces for future reinforcement-learning integration.
+- **Adaptive-memory extension points** — `ActionLogger`, `RewardSignal`, `PolicyHook`; no learned policy claim.
 - **Dashboard Web UI** — React + FastAPI dashboard with Cytoscape.js graph
   visualization and real-time log streaming.
 - **ChronosGate integration** — pre-execution safety evaluation is provided by
@@ -125,28 +111,37 @@ full commit SHA and verify the source archive checksum for remote execution.
 
 ## How It Works
 
-ChronosGraph runs as a FastMCP server written in Python 3.12+. Agents call
-tools such as `memory_save`, `memory_search`, and `memory_search_graph` over
-MCP. Saved memories are chunked, embedded, stored, and (when graph mode is
-enabled) linked into a temporal graph. Search blends vector similarity,
-full-text ranking, and graph traversal results into a single ranked list.
+The memory engine classifies, chunks and embeds saved content, then fuses vector,
+keyword and optional graph results for retrieval. Both transports reuse the
+engine but expose different contracts.
 
-For exact tool contracts, state transitions, and design invariants, see
-[SPEC.md](SPEC.md). For a human-oriented architecture walkthrough, see
-[docs/embedding-models.md](docs/embedding-models.md) (model choices) and the
-detailed troubleshooting guides under [docs/troubleshooting/](docs/troubleshooting/).
+| Mode | Entry point | Scope |
+| --- | --- | --- |
+| Local stdio | `context-store` | Local tools/resources and configurable backends |
+| Managed remote pilot | `context-store-remote` | Credential-scoped save/search, SQLite, in-memory cache and offline local model |
 
----
+Remote project identity is credential-bound, not the local project normalization
+contract. See [SPEC.md](SPEC.md) and [Remote MCP](docs/remote-mcp.md).
+
+## Agent Setup
+
+Delegate automated setup to the [canonical Agent Setup Protocol](docs/agent-setup-protocol.md).
+It distinguishes local package installation from connecting to an existing remote endpoint.
+
+```text
+Set up https://github.com/yohi/chronos-graph for my AI agent.
+Follow https://raw.githubusercontent.com/yohi/chronos-graph/master/docs/agent-setup-protocol.md.
+```
 
 ## Usage
 
-Once the MCP server is registered, an agent can call tools such as:
+In selective mode, use authorized, non-sensitive synthetic data. These are illustrative tool arguments. For remote, omit `project` or supply the exact credential-bound project.
 
 ```json
 {
   "tool": "memory_save",
   "params": {
-    "content": "User prefers concise answers with concrete examples.",
+    "content": "Synthetic example: run unit tests before changing the API.",
     "project": "my-project",
     "tags": ["preference"]
   }
@@ -157,7 +152,7 @@ Once the MCP server is registered, an agent can call tools such as:
 {
   "tool": "memory_search",
   "params": {
-    "query": "What does the user prefer?",
+    "query": "What is the API change convention?",
     "project": "my-project",
     "top_k": 5
   }
@@ -200,6 +195,7 @@ guidance, see [docs/embedding-models.md](docs/embedding-models.md).
   embedding models.
 - [Troubleshooting](docs/troubleshooting/) — operational problem solving.
 - [SPEC.md](SPEC.md) — normative technical specification.
+- [Roadmap #384](https://github.com/yohi/chronos-graph/issues/384) / [Changelog](CHANGELOG.md)
 - [Remote MCP Pilot](docs/remote-mcp.md) — opt-in authenticated remote MCP
   (`context-store-remote`) and its deployment contract.
 
@@ -219,7 +215,7 @@ uv run pytest tests/integration/ -v
 
 # Lint / format
 uv run ruff check src/ tests/
-uv run ruff format src/ tests/
+uv run ruff format --check src/ tests/
 
 # Type check
 uv run mypy src/
@@ -235,36 +231,11 @@ pnpm run test:unit
 
 For isolated test/static-analysis sandboxes, see [SPEC.md §18](SPEC.md).
 
-## Set up with an AI coding agent
-
-You can hand off setup of this repository to an AI coding agent (Claude Code,
-Cursor, OpenCode, etc.) by pasting one of the prompts below, depending on what
-you want to set up.
-
-### Use ChronosGraph as a long-term-memory MCP server
+To delegate development setup:
 
 ```text
-Set up https://github.com/yohi/chronos-graph as a long-term-memory MCP server
-for an AI agent. First read the canonical setup source at
-https://raw.githubusercontent.com/yohi/chronos-graph/master/docs/agent-setup-protocol.md.
-Use a structured question tool for every blocking step and before any side
-effect. Follow the protocol, register the generated MCP configuration only
-after approval, reload the client, and verify MCP initialization plus a
-mode-appropriate memory tool smoke test. In selective mode, use
-memory_search/memory_save; in all mode, verify the turn-end hook/plugin and
-read back the stored memory instead of calling memory_save directly. Do not
-create configuration or hook files manually.
-```
-
-### Set up the repository for local development
-
-```text
-Set up this repository (https://github.com/yohi/chronos-graph) for local
-development. First read the canonical setup source at
-https://raw.githubusercontent.com/yohi/chronos-graph/master/AGENTS.md.
-Use a structured question tool for every blocking step and before any side
-effect. Follow its installation and verification instructions, and report
-the exact commands and results without committing or pushing changes.
+Set up https://github.com/yohi/chronos-graph for local development.
+Follow https://raw.githubusercontent.com/yohi/chronos-graph/master/AGENTS.md.
 ```
 
 ---

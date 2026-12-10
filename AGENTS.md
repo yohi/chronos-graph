@@ -14,7 +14,7 @@ Run all Python commands through `uv` (never plain `python`/`pip`).
 
 - **Install deps**: `uv sync --all-extras`
 - **Run tests**: `uv run pytest tests/unit/ -v` (integration: `uv run pytest tests/integration/ -v`)
-- **Lint / Format**: `uv run ruff check src/ tests/` and `uv run ruff format src/ tests/`
+- **Lint / Format**: `uv run ruff check src/ tests/` and `uv run ruff format --check src/ tests/`
 - **Type check**: `uv run mypy src/`
 - **Frontend** (in `frontend/`): `pnpm install && pnpm run lint && pnpm run test:unit`
 
@@ -31,7 +31,22 @@ Before declaring work complete, run the lint, type check, and tests relevant to 
 
 ## Progressive Disclosure
 
-The following resources are available for task-specific context. Read them only when relevant to your current task.
+Read the relevant canonical source before changing a contract. Follow the
+[yohi documentation architecture standard](https://github.com/yohi/.github/blob/926a5360f38a9daf9bcb59cfb60c5cf2a178428d/docs/documentation-architecture.md).
+Keep English canonical and Japanese localization human-facing. Preserve historical
+plans, fixtures and evidence, and do not remove valid specification details
+merely to shorten a document.
+
+| Topic | Location |
+|---|---|
+| **System architecture & database schema** | `SPEC.md` |
+| **Agent Skills distribution & sync contract** | `SPEC.md` §19 |
+| **Setup flow and environment variables** | `docs/agent-setup-protocol.md` |
+| **Repository-owned Agent instruction source** | `agent-assets/` |
+| **Dashboard frontend** | `frontend/` |
+| **Troubleshooting guides** | `docs/troubleshooting/` |
+| **Remote MCP protocol, deployment and operations** | `docs/remote-mcp.md` |
+| **Configuration reference** | `docs/configuration.md` |
 
 ## Agent-driven setup
 
@@ -40,8 +55,9 @@ this repository. The setup path branches depending on the user's goal:
 
 - **Use ChronosGraph as a long-term-memory MCP server** — follow
   [docs/agent-setup-protocol.md](docs/agent-setup-protocol.md) as the canonical
-  setup source. This path installs and configures the MCP server for end-user
-  agents. It is described in the dedicated protocol and is not duplicated here.
+  setup source. This path distinguishes local stdio installation from connecting to an existing
+  managed remote endpoint. It is described in the dedicated protocol and is
+  not duplicated here.
 - **Set up the repository for local development** — follow the "How to work on
   this project" section in this file (AGENTS.md) as the canonical setup source.
   This path installs Python dependencies through `uv`, runs tests, and prepares
@@ -106,7 +122,7 @@ verification commands that match the files it touched:
 
 1. Python backend: `uv run pytest tests/unit/ -v`
 2. Lint: `uv run ruff check src/ tests/`
-3. Format: `uv run ruff format src/ tests/`
+3. Format: `uv run ruff format --check src/ tests/`
 4. Type check: `uv run mypy src/`
 5. Frontend (if `frontend/` changed): `cd frontend/ && pnpm install && pnpm run lint && pnpm run test:unit`
 
@@ -123,11 +139,3 @@ and the next safe action. Do not suppress type errors or delete failing tests.
   repository from `context_store/`.
 - Do not run `EmbeddingProvider.embed()` or other network/LLM I/O inside a
   database transaction lock.
-| Topic | Location |
-|---|---|
-| **System architecture & database schema** | `SPEC.md` |
-| **Agent Skills distribution & sync contract** | `SPEC.md` §19 |
-| **Setup flow and environment variables** | `docs/agent-setup-protocol.md` |
-| **Repository-owned Agent instruction source** | `agent-assets/` |
-| **Dashboard frontend** | `frontend/` |
-| **Troubleshooting guides** | `docs/troubleshooting/` |

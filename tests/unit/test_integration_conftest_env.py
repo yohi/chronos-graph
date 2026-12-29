@@ -1,64 +1,43 @@
+"""integration fixture が製品用・レガシーの接続変数を参照しないことを固定する。
+
+以前は POSTGRES_* / PG_* への fallback を仕様として固定していたが、本番設定を
+引き継ぐ原因だったため、TEST_* のみを読む契約へ置き換えた。
+"""
+
 from __future__ import annotations
 
 import importlib
-import sys
-from contextlib import contextmanager
+
+from tests import safety
 
 
-@contextmanager
-def _reloaded_integration_conftest():
-    integration_conftest = sys.modules.get("tests.integration.conftest")
-    original_values = None
-    if integration_conftest is not None:
-        original_values = {
-            name: getattr(integration_conftest, name)
-            for name in ("PG_HOST", "PG_PORT", "PG_DB", "PG_USER", "PG_PASSWORD")
-        }
-    else:
-        integration_conftest = importlib.import_module("tests.integration.conftest")
-    try:
-        yield importlib.reload(integration_conftest)
-    finally:
-        if original_values is not None:
-            for name, value in original_values.items():
-                setattr(integration_conftest, name, value)
+def test_conftest_exposes_no_connection_constants(monkeypatch):
+    for prefix in ("POSTGRES", "PG"):
+        monkeypatch.setenv(f"{prefix}_HOST", "legacy-host")
+        monkeypatch.setenv(f"{prefix}_PASSWORD", "legacy_password")
+
+    conftest = importlib.reload(importlib.import_module("tests.integration.conftest"))
+
+    assert not [n for n in vars(conftest) if n.startswith(("PG_", "NEO4J_", "REDIS_"))]
 
 
-def test_postgres_env_takes_precedence_over_legacy_pg_env(monkeypatch):
-    monkeypatch.setenv("POSTGRES_HOST", "host.docker.internal")
-    monkeypatch.setenv("POSTGRES_PORT", "5435")
-    monkeypatch.setenv("POSTGRES_DB", "context_store_test")
-    monkeypatch.setenv("POSTGRES_USER", "context_store")
-    monkeypatch.setenv("POSTGRES_PASSWORD", "dev_password")
-    monkeypatch.setenv("PG_HOST", "localhost")
-    monkeypatch.setenv("PG_PORT", "15432")
-    monkeypatch.setenv("PG_DB", "context_store")
-    monkeypatch.setenv("PG_USER", "legacy_user")
-    monkeypatch.setenv("PG_PASSWORD", "legacy_password")
+def test_dedicated_test_settings_take_precedence_over_product_settings():
+    product = {
+        "POSTGRES_HOST": "db.production.invalid",
+        "POSTGRES_DB": "context_store",
+        "PG_HOST": "legacy-host",
+        "PG_PASSWORD": "legacy_password",
+    }
+    dedicated = {
+        "TEST_DB_HOST": "localhost",
+        "TEST_DB_PORT": "5435",
+        "TEST_DB_NAME": "context_store_test",
+        "TEST_DB_USER": "context_store_test",
+        "TEST_DB_PASSWORD": "test_only_password",
+    }
 
-    with _reloaded_integration_conftest() as integration_conftest:
-        assert integration_conftest.PG_HOST == "host.docker.internal"
-        assert integration_conftest.PG_PORT == 5435
-        assert integration_conftest.PG_DB == "context_store_test"
-        assert integration_conftest.PG_USER == "context_store"
-        assert integration_conftest.PG_PASSWORD == "dev_password"
+    target = safety.postgres_target(safety.capture_environment({**product, **dedicated}))
 
-
-def test_legacy_pg_env_still_supported(monkeypatch):
-    monkeypatch.delenv("POSTGRES_HOST", raising=False)
-    monkeypatch.delenv("POSTGRES_PORT", raising=False)
-    monkeypatch.delenv("POSTGRES_DB", raising=False)
-    monkeypatch.delenv("POSTGRES_USER", raising=False)
-    monkeypatch.delenv("POSTGRES_PASSWORD", raising=False)
-    monkeypatch.setenv("PG_HOST", "legacy-host")
-    monkeypatch.setenv("PG_PORT", "15432")
-    monkeypatch.setenv("PG_DB", "legacy_db")
-    monkeypatch.setenv("PG_USER", "legacy_user")
-    monkeypatch.setenv("PG_PASSWORD", "legacy_password")
-
-    with _reloaded_integration_conftest() as integration_conftest:
-        assert integration_conftest.PG_HOST == "legacy-host"
-        assert integration_conftest.PG_PORT == 15432
-        assert integration_conftest.PG_DB == "legacy_db"
-        assert integration_conftest.PG_USER == "legacy_user"
-        assert integration_conftest.PG_PASSWORD == "legacy_password"
+    assert (target.host, target.port) == ("localhost", 5435)
+    assert (target.database, target.user) == ("context_store_test", "context_store_test")
+    assert target.password.get_secret_value() == "test_only_password"

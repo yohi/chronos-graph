@@ -80,18 +80,21 @@ def build_profile_env(profile: str) -> dict[str, str]:
     if profile != "integration":
         return env
 
+    # Only TEST_* names enter the sandbox; tests never read the product variables.
     test_db_host = os.environ.get("TEST_DB_HOST", "host.docker.internal")
     env.update(
         {
-            "POSTGRES_HOST": test_db_host,
-            "POSTGRES_PORT": os.environ.get("TEST_DB_PORT", "5435"),
-            "POSTGRES_DB": os.environ.get("TEST_DB_NAME", "context_store_test"),
-            "POSTGRES_USER": os.environ.get("TEST_DB_USER", "context_store"),
-            "POSTGRES_PASSWORD": os.environ.get("TEST_DB_PASSWORD", "dev_password"),
-            "NEO4J_URI": os.environ.get("TEST_NEO4J_URI", "bolt://host.docker.internal:7687"),
-            "NEO4J_USER": os.environ.get("TEST_NEO4J_USER", "neo4j"),
-            "NEO4J_PASSWORD": os.environ.get("TEST_NEO4J_PASSWORD", "dev_password"),
-            "REDIS_URL": os.environ.get("TEST_REDIS_URL", "redis://host.docker.internal:6379/1"),
+            "TEST_DB_HOST": test_db_host,
+            "TEST_DB_PORT": os.environ.get("TEST_DB_PORT", "5435"),
+            "TEST_DB_NAME": os.environ.get("TEST_DB_NAME", "context_store_test"),
+            "TEST_DB_USER": os.environ.get("TEST_DB_USER", "context_store_test"),
+            "TEST_DB_PASSWORD": os.environ.get("TEST_DB_PASSWORD", "test_only_password"),
+            "TEST_NEO4J_URI": os.environ.get("TEST_NEO4J_URI", "bolt://host.docker.internal:7687"),
+            "TEST_NEO4J_USER": os.environ.get("TEST_NEO4J_USER", "neo4j"),
+            "TEST_NEO4J_PASSWORD": os.environ.get("TEST_NEO4J_PASSWORD", "dev_password"),
+            "TEST_REDIS_URL": os.environ.get(
+                "TEST_REDIS_URL", "redis://host.docker.internal:6379/1"
+            ),
         }
     )
     _validate_db_host_consistency(env)
@@ -100,12 +103,12 @@ def build_profile_env(profile: str) -> dict[str, str]:
 
 def _validate_db_host_consistency(env: dict[str, str]) -> None:
     """Validate that all integration DB hosts point to the same host.
-    Raises ValueError if POSTGRES_HOST, NEO4J_URI hostname, and REDIS_URL
+    Raises ValueError if TEST_DB_HOST, TEST_NEO4J_URI hostname, and TEST_REDIS_URL
     hostname are not identical.
     """
-    pg_host = env.get("POSTGRES_HOST")
-    neo4j_uri = env.get("NEO4J_URI", "")
-    redis_url = env.get("REDIS_URL", "")
+    pg_host = env.get("TEST_DB_HOST")
+    neo4j_uri = env.get("TEST_NEO4J_URI", "")
+    redis_url = env.get("TEST_REDIS_URL", "")
 
     neo4j_host = urlparse(neo4j_uri).hostname if neo4j_uri else None
     redis_host = urlparse(redis_url).hostname if redis_url else None
@@ -114,7 +117,7 @@ def _validate_db_host_consistency(env: dict[str, str]) -> None:
     if len(hosts) > 1:
         raise ValueError(
             f"Integration profile requires all DB hosts to match. "
-            f"Found: POSTGRES_HOST={pg_host}, NEO4J_HOST={neo4j_host}, "
+            f"Found: TEST_DB_HOST={pg_host}, NEO4J_HOST={neo4j_host}, "
             f"REDIS_HOST={redis_host}",
         )
 

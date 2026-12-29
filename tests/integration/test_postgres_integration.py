@@ -1,7 +1,7 @@
 """
 Integration tests for PostgreSQL Storage Adapter.
 
-Requires: docker compose up -d postgres
+Requires: docker compose up -d postgres and TEST_DB_* (SPEC.md §18.6)
 Each test runs inside a transaction that is rolled back after the test.
 """
 
@@ -16,6 +16,7 @@ import pytest_asyncio
 from context_store.models.memory import Memory, MemoryType, SourceType
 from context_store.storage.postgres import PostgresStorageAdapter
 from context_store.storage.protocols import MemoryFilters, StorageError
+from tests import safety
 
 pytestmark = pytest.mark.integration
 
@@ -48,7 +49,7 @@ async def adapter(db_session):
 
     mock_pool.acquire = MagicMock(return_value=_FakeAcquire())
 
-    await db_session.execute("TRUNCATE TABLE memories")
+    await safety.truncate_memories(db_session)
     adp = PostgresStorageAdapter(mock_pool)
     return adp
 

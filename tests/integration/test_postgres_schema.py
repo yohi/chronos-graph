@@ -1,28 +1,18 @@
 """
 Integration tests for PostgreSQL schema.
 
-These tests require: docker compose up -d postgres
+These tests require: docker compose up -d postgres and TEST_DB_* (SPEC.md §18.6)
 They verify the schema was applied correctly.
 """
 
-import asyncpg
 import pytest
 import pytest_asyncio
 
-from tests.integration.conftest import PG_DB, PG_HOST, PG_PASSWORD, PG_PORT, PG_USER
-
 
 @pytest_asyncio.fixture
-async def pg_conn():
-    conn = await asyncpg.connect(
-        host=PG_HOST,
-        port=PG_PORT,
-        database=PG_DB,
-        user=PG_USER,
-        password=PG_PASSWORD,
-    )
-    yield conn
-    await conn.close()
+async def pg_conn(postgres_pool):
+    async with postgres_pool.acquire() as conn:
+        yield conn
 
 
 @pytest.mark.asyncio

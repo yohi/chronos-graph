@@ -32,16 +32,16 @@ profiles:
         - "${TEST_DB_HOST:-host.docker.internal}"
     env:
       OPENSANDBOX: "1"
-      POSTGRES_HOST: "${TEST_DB_HOST:-host.docker.internal}"
-      POSTGRES_PORT: "${TEST_DB_PORT:-5435}"
-      POSTGRES_DB: "${TEST_DB_NAME:-context_store_test}"
-      POSTGRES_USER: "${TEST_DB_USER:-context_store}"
+      # テストは TEST_* だけを読む(tests/safety.py)。製品用の変数名では渡さない。
+      TEST_DB_HOST: "${TEST_DB_HOST:-host.docker.internal}"
+      TEST_DB_PORT: "${TEST_DB_PORT:-5435}"
+      TEST_DB_NAME: "${TEST_DB_NAME:-context_store_test}"
+      TEST_DB_USER: "${TEST_DB_USER:-context_store_test}"
       # WARNING: The default fallbacks are for local development only.
       # You MUST override them in CI or production environments.
-      POSTGRES_PASSWORD: "${TEST_DB_PASSWORD:-dev_password}"
-      NEO4J_URI: "${TEST_NEO4J_URI:-bolt://host.docker.internal:7687}"
-      # NOTE: 本体 Settings (src/context_store/config.py) は NEO4J_USER / NEO4J_PASSWORD を
-      # 個別に読む。結合形式の NEO4J_AUTH は読まれないため分割して渡すこと。
-      NEO4J_USER: "${TEST_NEO4J_USER:-neo4j}"
-      NEO4J_PASSWORD: "${TEST_NEO4J_PASSWORD:-dev_password}"
-      REDIS_URL: "${TEST_REDIS_URL:-redis://host.docker.internal:6379/1}"
+      TEST_DB_PASSWORD: "${TEST_DB_PASSWORD:-test_only_password}"
+      TEST_NEO4J_URI: "${TEST_NEO4J_URI:-bolt://host.docker.internal:7687}"
+      # NOTE: ユーザー名とパスワードは結合形式の NEO4J_AUTH ではなく分割して渡すこと。
+      TEST_NEO4J_USER: "${TEST_NEO4J_USER:-neo4j}"
+      TEST_NEO4J_PASSWORD: "${TEST_NEO4J_PASSWORD:-dev_password}"
+      TEST_REDIS_URL: "${TEST_REDIS_URL:-redis://host.docker.internal:6379/1}"

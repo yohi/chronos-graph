@@ -211,7 +211,8 @@ uv sync --all-extras
 
 # Tests
 uv run pytest tests/unit/ -v
-uv run pytest tests/integration/ -v
+# Integration tests run only in a loopback-only network namespace (SPEC.md §18.6)
+unshare -rn sh -c 'ip link set lo up && uv run --no-sync pytest tests/integration/ -v'
 
 # Lint / format
 uv run ruff check src/ tests/

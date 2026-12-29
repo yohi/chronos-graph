@@ -203,7 +203,8 @@ uv sync --all-extras
 
 # テスト
 uv run pytest tests/unit/ -v
-uv run pytest tests/integration/ -v
+# 結合テストは loopback のみの network namespace でだけ実行できます（SPEC.md §18.6）
+unshare -rn sh -c 'ip link set lo up && uv run --no-sync pytest tests/integration/ -v'
 
 # Lint / format
 uv run ruff check src/ tests/

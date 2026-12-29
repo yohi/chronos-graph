@@ -2305,11 +2305,11 @@ DEFAULT_PROFILE = "lite"
   pool min_ready: 1, max_instances: 3, idle_timeout: 600, egress allow
   pypi.org / files.pythonhosted.org / registry.npmjs.org.
 - integration: extends lite, reuses lite image, adds DB host to egress
-  (default host.docker.internal) and POSTGRES_*, NEO4J_USER, NEO4J_PASSWORD,
-  REDIS_URL environment variables.
-- Pass NEO4J_USER and NEO4J_PASSWORD separately rather than combined
-  NEO4J_AUTH because Settings reads separate variables.
-- Fallback defaults such as dev_password are local-development only.
+  (default host.docker.internal) and TEST_DB_*, TEST_NEO4J_*, TEST_REDIS_URL
+  environment variables. Product names such as POSTGRES_* are never passed.
+- Pass TEST_NEO4J_USER and TEST_NEO4J_PASSWORD separately rather than combined
+  NEO4J_AUTH.
+- Fallback defaults such as test_only_password are local-development only.
   Override TEST_DB_PASSWORD and similar variables in CI/production.
 
 **docker-compose opensandbox service:**
@@ -2392,8 +2392,45 @@ def _sandbox_aware_sqlite(tmp_path, monkeypatch, sandbox_aware_sqlite_env):
 **DB connections (integration):**
 Sandbox connects to Devcontainer DBs through host.docker.internal (Docker
 bridge gateway). Devcontainer already exposes host ports: Postgres 5435:5432,
-Neo4j 7474 and 7687, Redis 6379. build_profile_env() sets POSTGRES_*,
-NEO4J_* and REDIS_URL, which Settings (env_prefix="") reads directly.
+Neo4j 7474 and 7687, Redis 6379. build_profile_env() sets TEST_DB_*,
+TEST_NEO4J_* and TEST_REDIS_URL, the only connection variables tests read.
+
+**Test safety boundary (tests/safety.py):**
+tests/conftest.py activates the boundary before any test module or product code
+reads the environment. If it cannot be established, pytest does not start.
+
+| Layer | Contract |
+| --- | --- |
+| OS isolation | Every test under tests/integration/ stops before it starts unless loopback is the only active interface in the network namespace. This is read from the kernel, not from an environment variable. |
+| Credentials | Read only TEST_DB_{HOST,PORT,NAME,USER,PASSWORD}, TEST_NEO4J_{URI,USER,PASSWORD} and TEST_REDIS_URL, with no fallback or default. Remove every Settings variable, libpq PG* and DATABASE_URL from the process, and disable .env. Reject a test password that equals a product one. |
+| Destination | Before creating a client, accept only loopback, an absolute UNIX socket directory, or host.docker.internal when OPENSANDBOX=1. Accept only *_test databases, bolt:// and redis:// with a non-zero DB. |
+| Network | A Python audit hook rejects DNS lookups and connections to other addresses before any packet is sent. Known DB ports on loopback also need an approved target, because they may be tunnels. |
+| Database identity | Every pooled connection, and again immediately before TRUNCATE, must have the admin-owned marker comment and a restricted role: no superuser-like attribute, no pg_* membership, not the database owner, no CONNECT on other databases. |
+
+- Missing TEST_* settings skip with NOT_RUN. An unverified or unreachable
+  PostgreSQL target fails with BLOCKED. Neither counts as a pass.
+- Messages name variables and reasons, never values.
+- Neo4j and Redis have no disposable-database marker, so fixtures expose only a
+  connectivity probe without write access. Supabase has no integration target.
+- The audit hook alone is not network isolation: native code and non-Python
+  subprocesses bypass it. OS isolation is the layer that stops them, so unit
+  tests, which do not require it, have only the hook and the credential layer.
+- A loopback-only namespace still shares mounted UNIX sockets. Do not mount
+  docker.sock or a host database socket into the test environment.
+
+Run without external backends, or with a disposable PostgreSQL container that has
+no network of its own and shares its namespace with the test container:
+
+```bash
+unshare -rn sh -c 'ip link set lo up && uv run --no-sync pytest tests/integration/ -v'
+
+docker run --network none --name <test-db> ...        # docker/postgres/ image and init files
+docker run --network container:<test-db> ...          # TEST_DB_HOST=127.0.0.1, TEST_DB_PORT=5432
+```
+
+The OpenSandbox integration profile has a routed interface, and its egress policy
+cannot be confirmed from inside. Integration tests are therefore BLOCKED there
+until that boundary has been verified and the contract extended.
 
 **Test DB isolation (docker/postgres/):**
 Use context_store_test to avoid contaminating development context_store.
@@ -2404,11 +2441,12 @@ Delegate DB creation and schema application to docker/postgres/zz-apply-schema.s
 ```bash
 # Excerpt from zz-apply-schema.sh
 apply_schema "${POSTGRES_DB:-context_store}"
-ensure_database "${TEST_DB_NAME:-context_store_test}"   # CREATE DATABASE + GRANT
-apply_schema "${TEST_DB_NAME:-context_store_test}"
+provision_test_database   # database, restricted role, schema, marker comment
 ```
 
-- Neo4j: Community Edition uses a single DB; clean up in test setup/teardown.
+- Initialization scripts run only on an empty data volume. A volume created
+  before the marker existed stays BLOCKED until it is provisioned again.
+- Neo4j: Community Edition uses a single DB, so tests only probe connectivity.
 - Redis: SELECT 1 (DB 1) isolates tests from development DB 0.
 
 **Integration egress:** Allow only pypi.org, files.pythonhosted.org and

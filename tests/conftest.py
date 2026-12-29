@@ -16,6 +16,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests import safety
+
+# 他のテストモジュールや製品コードが環境変数を読む前に、安全境界を確立する。
+safety.activate()
+
 if TYPE_CHECKING:
     from context_store.embedding.protocols import EmbeddingProvider
 

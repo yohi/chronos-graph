@@ -32,6 +32,50 @@ ensure_database() {
   fi
 }
 
+# Provision the disposable test database (SPEC.md §18.6). tests/safety.py refuses to
+# run destructive fixtures unless every property set up here can be verified:
+#   - the admin-owned marker comment exists on the test database, and
+#   - the test role is unprivileged, does not own the database (so it cannot forge
+#     the marker) and cannot connect to any other database.
+# The test role owns only the tables, which TRUNCATE requires.
+provision_test_database() {
+  local admin_db="${POSTGRES_DB:-context_store}"
+  export TEST_DB_NAME="${TEST_DB_NAME:-context_store_test}"
+  export TEST_DB_USER="${TEST_DB_USER:-context_store_test}"
+  export TEST_DB_PASSWORD="${TEST_DB_PASSWORD:-test_only_password}"
+
+  if [[ ! "$TEST_DB_NAME" =~ ^[a-z0-9_]+_test$ ]] || [ "$TEST_DB_NAME" = "$admin_db" ]; then
+    echo "TEST_DB_NAME must be a dedicated *_test database" >&2
+    return 1
+  fi
+  if [[ ! "$TEST_DB_USER" =~ ^[a-z0-9_]+$ ]] || [ "$TEST_DB_USER" = "$POSTGRES_USER" ]; then
+    echo "TEST_DB_USER must be a dedicated role, not POSTGRES_USER" >&2
+    return 1
+  fi
+
+  ensure_database "$TEST_DB_NAME"
+
+  # The password is read from the environment to keep it out of process arguments.
+  psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$TEST_DB_NAME" \
+    -v admin_db="$admin_db" <<'SQL'
+\set db `printf '%s' "$TEST_DB_NAME"`
+\set role `printf '%s' "$TEST_DB_USER"`
+\set password `printf '%s' "$TEST_DB_PASSWORD"`
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_bigm;
+CREATE ROLE :"role" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+  PASSWORD :'password';
+REVOKE CONNECT ON DATABASE :"admin_db" FROM PUBLIC;
+REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
+GRANT CONNECT ON DATABASE :"db" TO :"role";
+GRANT USAGE, CREATE ON SCHEMA public TO :"role";
+SET ROLE :"role";
+\i /docker-entrypoint-initdb.d/schema.sql
+RESET ROLE;
+COMMENT ON DATABASE :"db" IS 'chronos-graph:disposable-test-database:v1';
+SQL
+}
+
 apply_schema "${POSTGRES_DB:-context_store}"
-ensure_database "${TEST_DB_NAME:-context_store_test}"
-apply_schema "${TEST_DB_NAME:-context_store_test}"
+provision_test_database

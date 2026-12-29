@@ -5,8 +5,8 @@ import pytest
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-async def test_redis_connectivity(redis_client):
+async def test_redis_connectivity(redis_probe):
     try:
-        await redis_client.ping()
+        await redis_probe.ping()
     except Exception as exc:
-        pytest.skip(f"Redis not reachable: {exc}")
+        pytest.skip(f"NOT_RUN: Redis not reachable ({type(exc).__name__})")

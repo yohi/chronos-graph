@@ -220,15 +220,15 @@ class TestSetupSandbox:
             image=runner.PROFILE_IMAGES["integration"],
             env={
                 "OPENSANDBOX": "1",
-                "POSTGRES_HOST": "host.docker.internal",
-                "POSTGRES_PORT": "5435",
-                "POSTGRES_DB": "context_store_test",
-                "POSTGRES_USER": "context_store",
-                "POSTGRES_PASSWORD": "dev_password",
-                "NEO4J_URI": "bolt://host.docker.internal:7687",
-                "NEO4J_USER": "neo4j",
-                "NEO4J_PASSWORD": "dev_password",
-                "REDIS_URL": "redis://host.docker.internal:6379/1",
+                "TEST_DB_HOST": "host.docker.internal",
+                "TEST_DB_PORT": "5435",
+                "TEST_DB_NAME": "context_store_test",
+                "TEST_DB_USER": "context_store_test",
+                "TEST_DB_PASSWORD": "test_only_password",
+                "TEST_NEO4J_URI": "bolt://host.docker.internal:7687",
+                "TEST_NEO4J_USER": "neo4j",
+                "TEST_NEO4J_PASSWORD": "dev_password",
+                "TEST_REDIS_URL": "redis://host.docker.internal:6379/1",
             },
             metadata={"profile": "integration"},
             resource={"cpu": "2", "memory": "2Gi"},
@@ -394,6 +394,6 @@ class TestValidateDbHostConsistency:
         monkeypatch.setenv("TEST_REDIS_URL", "redis://pg-host:6379/1")
 
         env = runner.build_profile_env("integration")
-        assert env["POSTGRES_HOST"] == "pg-host"
-        assert env["NEO4J_URI"] == "bolt://pg-host:7687"
-        assert env["REDIS_URL"] == "redis://pg-host:6379/1"
+        assert env["TEST_DB_HOST"] == "pg-host"
+        assert env["TEST_NEO4J_URI"] == "bolt://pg-host:7687"
+        assert env["TEST_REDIS_URL"] == "redis://pg-host:6379/1"

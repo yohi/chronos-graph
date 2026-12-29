@@ -74,6 +74,8 @@ def exception_chain_contains(
         visited.add(id(current))
         if isinstance(current, expected):
             return True
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
         if current.__cause__ is not None:
             pending.append(current.__cause__)
         if current.__context__ is not None:

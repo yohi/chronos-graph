@@ -611,6 +611,22 @@ async def test_connectivity_blocks_guard_in_nested_exception_chain(backend: str)
 
 
 @pytest.mark.asyncio
+async def test_redis_connectivity_blocks_guard_in_exception_group() -> None:
+    from tests.integration.test_redis_connection import test_redis_connectivity
+
+    probe = AsyncMock()
+    probe.ping.side_effect = ExceptionGroup(
+        "Redis connection candidates failed",
+        [safety.TestNetworkBlockedError("synthetic private address")],
+    )
+
+    outcome = await _capture_connectivity_error(test_redis_connectivity, probe)
+
+    assert isinstance(outcome, safety.TestNetworkBlockedError)
+    assert outcome.__suppress_context__
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["redis", "neo4j"])
 async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
     if backend == "redis":

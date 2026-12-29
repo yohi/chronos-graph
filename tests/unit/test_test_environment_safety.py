@@ -539,6 +539,46 @@ async def test_redis_connectivity_does_not_skip_network_guard() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("families", [(socket.AF_INET,), (socket.AF_INET, socket.AF_INET6)])
+async def test_redis_connectivity_skips_when_real_candidates_are_refused(
+    monkeypatch: pytest.MonkeyPatch, families: tuple[int, ...]
+) -> None:
+    from tests.integration.test_redis_connection import test_redis_connectivity
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    answers = [
+        (
+            family,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("127.0.0.1", port) if family == socket.AF_INET else ("::1", port, 0, 0),
+        )
+        for family in families
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: answers)
+    attempted: list[tuple[str, int]] = []
+    open_connection = asyncio.open_connection
+
+    async def record_attempt(*args: Any, **kwargs: Any) -> Any:
+        attempted.append((kwargs["host"], kwargs["family"]))
+        return await open_connection(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", record_attempt)
+    env = _capture({"TEST_REDIS_URL": f"redis://localhost:{port}/1"})
+    probe = safety.open_redis_probe(env)
+    try:
+        outcome = await _capture_connectivity_error(test_redis_connectivity, probe)
+    finally:
+        await probe.aclose()
+
+    assert isinstance(outcome, pytest.skip.Exception)
+    assert attempted == [(answer[4][0], answer[0]) for answer in answers]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["redis", "neo4j"])
 async def test_connectivity_blocks_guard_in_nested_exception_chain(backend: str) -> None:
     guard_error = safety.TestNetworkBlockedError("synthetic private address")

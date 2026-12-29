@@ -14,6 +14,7 @@ integration テストは、さらに OS レベルの隔離(loopback 以外の経
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import fcntl
 import functools
@@ -636,9 +637,44 @@ def open_neo4j_probe(env: TestEnvironment) -> ConnectivityProbe:
 
 def open_redis_probe(env: TestEnvironment) -> ConnectivityProbe:
     import redis.asyncio as redis_asyncio
+    from redis.asyncio.connection import Connection as RedisAsyncConnection
 
     url = redis_url(env)
     _, host, port = _parse_url(env, "TEST_REDIS_URL", "redis")
     approve_destination(host, port)
-    client = redis_asyncio.from_url(url.get_secret_value())
+
+    class CandidateConnection(RedisAsyncConnection):
+        async def _connect(self) -> None:
+            candidates = await asyncio.get_running_loop().getaddrinfo(
+                self.host,
+                self.port,
+                type=socket.SOCK_STREAM,
+            )
+            failures: list[Exception] = []
+            for family, _, _, _, address in candidates:
+                try:
+                    async with asyncio.timeout(self.socket_connect_timeout):
+                        reader, writer = await asyncio.open_connection(
+                            host=address[0],
+                            port=address[1],
+                            family=family,
+                        )
+                except Exception as exc:
+                    failures.append(exc)
+                    continue
+
+                self._reader = reader
+                self._writer = writer
+                sock = writer.transport.get_extra_info("socket")
+                if sock:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return
+            if not failures:
+                raise RuntimeError("Redis resolver returned no connection candidates")
+            raise ExceptionGroup("Redis connection candidates failed", failures)
+
+    client = redis_asyncio.from_url(
+        url.get_secret_value(),
+        connection_class=CandidateConnection,
+    )
     return ConnectivityProbe(client.ping, client.aclose)

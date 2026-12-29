@@ -6,7 +6,7 @@ integration テストは、さらに OS レベルの隔離(loopback 以外の経
 監査フックは Python の外側の通信を止められず、単独では隔離の保証にならないため。
 
 1. 資格情報: ``TEST_*`` だけを読み、製品用の環境変数と ``.env`` は pytest 起動直後に無効化する。
-2. 通信: Python の監査フックで、許可していない宛先への DNS 解決と接続を通信前に拒否する。
+2. 通信: 標準 socket API の wrapper で C resolver 前に宛先を検証し、監査フックでも拒否する。
 3. DB: 管理者が付けた使い捨てマーカーと、低権限ロールの両方を確認できた接続だけを使う。
 
 例外メッセージには変数名と理由だけを載せ、接続先や資格情報の値は載せない。
@@ -14,6 +14,8 @@ integration テストは、さらに OS レベルの隔離(loopback 以外の経
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import fcntl
 import functools
 import ipaddress
@@ -58,6 +60,63 @@ class TestNetworkBlockedError(RuntimeError):
     """許可していない宛先への通信を、送信前に拒否した。"""
 
     __test__ = False
+
+
+def exception_chain_contains(
+    exc: BaseException, expected: type[BaseException] | tuple[type[BaseException], ...]
+) -> bool:
+    pending = [exc]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, expected):
+            return True
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
+
+
+def is_network_guard_error(exc: BaseException) -> bool:
+    """Return whether an exception or its explicit/implicit chain is guard-derived."""
+    return exception_chain_contains(exc, TestNetworkBlockedError)
+
+
+def is_connection_failure(exc: BaseException) -> bool:
+    """Recognize transport failures, requiring every grouped attempt to have failed."""
+    pending = [exc]
+    visited: set[int] = set()
+    network_errnos = {
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ECONNRESET,
+    }
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            return bool(current.exceptions) and all(
+                is_connection_failure(error) for error in current.exceptions
+            )
+        if isinstance(current, TimeoutError):
+            return True
+        if isinstance(current, OSError) and current.errno in network_errnos:
+            return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
 
 
 # --- 資格情報の分離 ----------------------------------------------------------
@@ -258,8 +317,10 @@ def redis_url(env: TestEnvironment) -> SecretStr:
 # --- 通信ガード --------------------------------------------------------------
 
 _approved_names: set[str] = set()
+_approved_name_addresses: dict[str, set[str]] = {}
 _approved_addresses: set[tuple[str, int]] = set()
 _approved_sockets: set[str] = set()
+_Socket = socket.socket
 
 
 def approve_destination(host: str, port: int) -> None:
@@ -274,7 +335,9 @@ def approve_destination(host: str, port: int) -> None:
         addresses = {str(info[4][0]) for info in socket.getaddrinfo(host, port)}
         if not addresses or any(ipaddress.ip_address(a).is_global for a in addresses):
             _approved_names.discard(host)
+            _approved_name_addresses.pop(host, None)
             raise UnsafeTestTargetError("BLOCKED: the sandbox host resolved to a public address")
+        _approved_name_addresses[host] = addresses
     _approved_addresses.update((_normalize_ip(address), port) for address in addresses)
 
 
@@ -340,6 +403,84 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         )
 
 
+def _guard_socket_address(address: Any, family: int) -> Any:
+    """検証済みの数値宛先だけを、C 層の socket API に渡す。"""
+    if isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str):
+        host, port = address[:2]
+        candidates: set[str] = set()
+        if host == "localhost":
+            candidates = {"::1"} if family == socket.AF_INET6 else {"127.0.0.1"}
+        elif host in _approved_name_addresses:
+            candidates = _approved_name_addresses[host]
+        if candidates:
+            candidates = {
+                candidate
+                for candidate in candidates
+                if ipaddress.ip_address(candidate).version
+                == (6 if family == socket.AF_INET6 else 4)
+                and _may_connect((candidate, port))
+            }
+            if not candidates:
+                raise TestNetworkBlockedError(
+                    "BLOCKED: hostname has no approved address for this socket family"
+                )
+            address = (sorted(candidates)[0], *address[1:])
+    if not _may_connect(address):
+        raise TestNetworkBlockedError("BLOCKED: socket destination is not an approved test host")
+    return address
+
+
+def _guard_bind_address(address: Any, family: int) -> Any:
+    """Allow wildcard/numeric bind addresses without relaxing outbound checks."""
+    if isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str):
+        host = address[0]
+        if host in ("", "0.0.0.0", "::"):  # noqa: S104 - wildcard bind is intentional here
+            return address
+        if host == "localhost":
+            host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
+            address = (host, *address[1:])
+        else:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError as exc:
+                raise TestNetworkBlockedError(
+                    "BLOCKED: socket bind hostname is not an approved numeric address"
+                ) from exc
+        return address
+    return _guard_socket_address(address, family)
+
+
+class _GuardedSocket(_Socket):
+    """Validate address arguments before CPython's C resolver is entered."""
+
+    def connect(self, address: Any) -> None:
+        return super().connect(_guard_socket_address(address, self.family))
+
+    def connect_ex(self, address: Any) -> int:
+        return super().connect_ex(_guard_socket_address(address, self.family))
+
+    def bind(self, address: Any) -> None:
+        return super().bind(_guard_bind_address(address, self.family))
+
+    def sendto(self, data: Any, *args: Any) -> int:
+        if len(args) == 1:
+            args = (_guard_socket_address(args[0], self.family),)
+        elif len(args) == 2:
+            args = (args[0], _guard_socket_address(args[1], self.family))
+        return super().sendto(data, *args)
+
+    def sendmsg(
+        self,
+        buffers: Any,
+        ancdata: Any = (),
+        flags: int = 0,
+        address: Any = None,
+    ) -> int:
+        if address is not None:
+            address = _guard_socket_address(address, self.family)
+        return super().sendmsg(buffers, ancdata, flags, address)
+
+
 # --- OS レベルの隔離 ----------------------------------------------------------
 
 _SIOCGIFFLAGS = 0x8913
@@ -391,6 +532,8 @@ def activate() -> None:
     sys.modules["uvloop"] = None  # type: ignore[assignment]
 
     sys.addaudithook(_audit)
+    setattr(socket, "socket", _GuardedSocket)  # noqa: B010
+    setattr(socket, "SocketType", _GuardedSocket)  # noqa: B010
     try:
         sys.audit("socket.connect", None, ("192.0.2.1", 9))
     except TestNetworkBlockedError:
@@ -516,9 +659,44 @@ def open_neo4j_probe(env: TestEnvironment) -> ConnectivityProbe:
 
 def open_redis_probe(env: TestEnvironment) -> ConnectivityProbe:
     import redis.asyncio as redis_asyncio
+    from redis.asyncio.connection import Connection as RedisAsyncConnection
 
     url = redis_url(env)
     _, host, port = _parse_url(env, "TEST_REDIS_URL", "redis")
     approve_destination(host, port)
-    client = redis_asyncio.from_url(url.get_secret_value())
+
+    class CandidateConnection(RedisAsyncConnection):
+        async def _connect(self) -> None:
+            candidates = await asyncio.get_running_loop().getaddrinfo(
+                self.host,
+                self.port,
+                type=socket.SOCK_STREAM,
+            )
+            failures: list[Exception] = []
+            for family, _, _, _, address in candidates:
+                try:
+                    async with asyncio.timeout(self.socket_connect_timeout):
+                        reader, writer = await asyncio.open_connection(
+                            host=address[0],
+                            port=address[1],
+                            family=family,
+                        )
+                except Exception as exc:
+                    failures.append(exc)
+                    continue
+
+                self._reader = reader
+                self._writer = writer
+                sock = writer.transport.get_extra_info("socket")
+                if sock:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return
+            if not failures:
+                raise RuntimeError("Redis resolver returned no connection candidates")
+            raise ExceptionGroup("Redis connection candidates failed", failures)
+
+    client = redis_asyncio.from_url(
+        url.get_secret_value(),
+        connection_class=CandidateConnection,
+    )
     return ConnectivityProbe(client.ping, client.aclose)

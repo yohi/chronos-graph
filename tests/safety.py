@@ -14,6 +14,7 @@ integration テストは、さらに OS レベルの隔離(loopback 以外の経
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import functools
 import ipaddress
@@ -58,6 +59,57 @@ class TestNetworkBlockedError(RuntimeError):
     """許可していない宛先への通信を、送信前に拒否した。"""
 
     __test__ = False
+
+
+def exception_chain_contains(
+    exc: BaseException, expected: type[BaseException] | tuple[type[BaseException], ...]
+) -> bool:
+    pending = [exc]
+    visited: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, expected):
+            return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
+
+
+def is_network_guard_error(exc: BaseException) -> bool:
+    """Return whether an exception or its explicit/implicit chain is guard-derived."""
+    return exception_chain_contains(exc, TestNetworkBlockedError)
+
+
+def is_connection_failure(exc: BaseException) -> bool:
+    """Recognize ordinary transport refusal/timeout without classifying arbitrary errors."""
+    pending = [exc]
+    visited: set[int] = set()
+    network_errnos = {
+        errno.ECONNREFUSED,
+        errno.ETIMEDOUT,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ECONNRESET,
+    }
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, TimeoutError):
+            return True
+        if isinstance(current, OSError) and current.errno in network_errnos:
+            return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
 
 
 # --- 資格情報の分離 ----------------------------------------------------------
@@ -258,8 +310,10 @@ def redis_url(env: TestEnvironment) -> SecretStr:
 # --- 通信ガード --------------------------------------------------------------
 
 _approved_names: set[str] = set()
+_approved_name_addresses: dict[str, set[str]] = {}
 _approved_addresses: set[tuple[str, int]] = set()
 _approved_sockets: set[str] = set()
+_Socket = socket.socket
 
 
 def approve_destination(host: str, port: int) -> None:
@@ -274,7 +328,9 @@ def approve_destination(host: str, port: int) -> None:
         addresses = {str(info[4][0]) for info in socket.getaddrinfo(host, port)}
         if not addresses or any(ipaddress.ip_address(a).is_global for a in addresses):
             _approved_names.discard(host)
+            _approved_name_addresses.pop(host, None)
             raise UnsafeTestTargetError("BLOCKED: the sandbox host resolved to a public address")
+        _approved_name_addresses[host] = addresses
     _approved_addresses.update((_normalize_ip(address), port) for address in addresses)
 
 
@@ -340,6 +396,61 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         )
 
 
+def _guard_socket_address(address: Any, family: int) -> Any:
+    """検証済みの数値宛先だけを、C 層の socket API に渡す。"""
+    if isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str):
+        host, port = address[:2]
+        candidates: set[str] = set()
+        if host == "localhost":
+            candidates = {"::1"} if family == socket.AF_INET6 else {"127.0.0.1"}
+        elif host in _approved_name_addresses:
+            candidates = _approved_name_addresses[host]
+        if candidates:
+            candidates = {
+                candidate
+                for candidate in candidates
+                if ipaddress.ip_address(candidate).version
+                == (6 if family == socket.AF_INET6 else 4)
+                and _may_connect((candidate, port))
+            }
+            if candidates:
+                address = (sorted(candidates)[0], *address[1:])
+    if not _may_connect(address):
+        raise TestNetworkBlockedError("BLOCKED: socket destination is not an approved test host")
+    return address
+
+
+class _GuardedSocket(_Socket):
+    """Validate address arguments before CPython's C resolver is entered."""
+
+    def connect(self, address: Any) -> None:
+        return super().connect(_guard_socket_address(address, self.family))
+
+    def connect_ex(self, address: Any) -> int:
+        return super().connect_ex(_guard_socket_address(address, self.family))
+
+    def bind(self, address: Any) -> None:
+        return super().bind(_guard_socket_address(address, self.family))
+
+    def sendto(self, data: Any, *args: Any) -> int:
+        if len(args) == 1:
+            args = (_guard_socket_address(args[0], self.family),)
+        elif len(args) == 2:
+            args = (args[0], _guard_socket_address(args[1], self.family))
+        return super().sendto(data, *args)
+
+    def sendmsg(
+        self,
+        buffers: Any,
+        ancdata: Any = (),
+        flags: int = 0,
+        address: Any = None,
+    ) -> int:
+        if address is not None:
+            address = _guard_socket_address(address, self.family)
+        return super().sendmsg(buffers, ancdata, flags, address)
+
+
 # --- OS レベルの隔離 ----------------------------------------------------------
 
 _SIOCGIFFLAGS = 0x8913
@@ -391,6 +502,8 @@ def activate() -> None:
     sys.modules["uvloop"] = None  # type: ignore[assignment]
 
     sys.addaudithook(_audit)
+    setattr(socket, "socket", _GuardedSocket)  # noqa: B010
+    setattr(socket, "SocketType", _GuardedSocket)  # noqa: B010
     try:
         sys.audit("socket.connect", None, ("192.0.2.1", 9))
     except TestNetworkBlockedError:

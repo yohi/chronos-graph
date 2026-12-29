@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import socket
 import subprocess
@@ -332,7 +333,15 @@ def test_representations_hide_credentials() -> None:
 # --- プロセスレベルの通信ガード -----------------------------------------------
 
 
-@pytest.mark.parametrize("address", [("192.0.2.1", 443), ("10.0.0.5", 5432), ("127.0.0.1", 5432)])
+@pytest.mark.parametrize(
+    "address",
+    [
+        ("192.0.2.1", 443),
+        ("10.0.0.5", 5432),
+        ("127.0.0.1", 5432),
+        ("localhost", 5432),
+    ],
+)
 def test_socket_guard_blocks_before_connect(address: tuple[str, int]) -> None:
     with socket.socket() as sock:
         sock.settimeout(1)
@@ -352,6 +361,74 @@ def test_socket_guard_blocks_ipv6_udp_and_postgres_unix_socket() -> None:
         sock.sendto(b"x", ("192.0.2.1", 53))
     with socket.socket(socket.AF_UNIX) as sock, pytest.raises(safety.TestNetworkBlockedError):
         sock.connect("/nonexistent/.s.PGSQL.5432")
+
+
+@pytest.mark.parametrize("operation", ["connect", "connect_ex", "sendto", "sendmsg", "bind"])
+def test_socket_guard_rejects_hostname_before_resolution(operation: str) -> None:
+    hostname = "unapproved.invalid"
+    socket_type = socket.SOCK_DGRAM if operation.startswith("send") else socket.SOCK_STREAM
+    with socket.socket(socket.AF_INET, socket_type) as sock:
+        with pytest.raises(safety.TestNetworkBlockedError):
+            if operation in {"connect", "connect_ex"}:
+                getattr(sock, operation)((hostname, 5432))
+            elif operation == "sendto":
+                sock.sendto(b"x", (hostname, 53))
+            elif operation == "sendmsg":
+                sock.sendmsg([b"x"], [], 0, (hostname, 53))
+            else:
+                sock.bind((hostname, 0))
+
+
+@pytest.mark.parametrize(
+    ("family", "numeric_host"),
+    [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")],
+)
+def test_direct_localhost_connection_uses_numeric_loopback(family: int, numeric_host: str) -> None:
+    with socket.socket(family, socket.SOCK_STREAM) as server:
+        server.bind((numeric_host, 0))
+        server.listen()
+        address = server.getsockname()
+
+        with socket.socket(family, socket.SOCK_STREAM) as client:
+            client.connect(("localhost", address[1]))
+            assert client.getpeername()[0] == numeric_host
+            connection, _ = server.accept()
+            connection.close()
+
+
+def test_approved_localhost_database_port_uses_numeric_destination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(safety, "_approved_addresses", set())
+    monkeypatch.setattr(safety, "_approved_names", set())
+    monkeypatch.setattr(safety, "_approved_name_addresses", {})
+
+    safety.approve_destination("localhost", 5432)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 5432))
+        server.listen()
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            client.connect(("localhost", 5432))
+            assert client.getpeername()[0] == "127.0.0.1"
+            connection, _ = server.accept()
+            connection.close()
+
+
+def test_approved_sandbox_hostname_is_replaced_by_verified_numeric_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(safety, "_approved_addresses", set())
+    monkeypatch.setattr(safety, "_approved_names", set())
+    monkeypatch.setattr(safety, "_approved_name_addresses", {})
+    answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 5435))]
+    with patch("socket.getaddrinfo", return_value=answer):
+        safety.approve_destination("host.docker.internal", 5435)
+
+    assert safety._guard_socket_address(("host.docker.internal", 5435), socket.AF_INET) == (
+        "127.0.0.1",
+        5435,
+    )
 
 
 def test_dns_guard_blocks_external_names_without_revealing_them() -> None:
@@ -421,6 +498,79 @@ async def test_redis_connectivity_does_not_skip_network_guard() -> None:
     probe.ping.side_effect = safety.TestNetworkBlockedError("blocked")
     with pytest.raises(safety.TestNetworkBlockedError):
         await test_redis_connectivity(probe)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["redis", "neo4j"])
+async def test_connectivity_blocks_guard_in_nested_exception_chain(backend: str) -> None:
+    guard_error = safety.TestNetworkBlockedError("synthetic private address")
+    middle = RuntimeError("synthetic credential")
+    middle.__context__ = guard_error
+    wrapped = RuntimeError("synthetic private address and credential")
+    wrapped.__cause__ = middle
+    probe = AsyncMock()
+    probe.ping.side_effect = wrapped
+
+    if backend == "redis":
+        from tests.integration.test_redis_connection import test_redis_connectivity
+
+        check = test_redis_connectivity
+    else:
+        from tests.integration.test_neo4j_connection import test_neo4j_connectivity
+
+        check = test_neo4j_connectivity
+
+    outcome = await _capture_connectivity_error(check, probe)
+
+    assert isinstance(outcome, safety.TestNetworkBlockedError)
+    assert outcome.__suppress_context__
+    assert "synthetic" not in str(outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["redis", "neo4j"])
+async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
+    if backend == "redis":
+        from redis.exceptions import ConnectionError as RedisConnectionError
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        from tests.integration.test_redis_connection import test_redis_connectivity
+
+        check = test_redis_connectivity
+        expected_errors = (
+            RedisConnectionError("synthetic"),
+            RedisTimeoutError("synthetic"),
+            ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"),
+            TimeoutError("synthetic"),
+        )
+    else:
+        from tests.integration.test_neo4j_connection import test_neo4j_connectivity
+
+        check = test_neo4j_connectivity
+        expected_errors = (
+            ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"),
+            TimeoutError("synthetic"),
+        )
+
+    for error in expected_errors:
+        probe = AsyncMock()
+        probe.ping.side_effect = error
+        outcome = await _capture_connectivity_error(check, probe)
+        assert isinstance(outcome, pytest.skip.Exception)
+
+    probe = AsyncMock()
+    probe.ping.side_effect = ValueError("unexpected synthetic failure")
+    outcome = await _capture_connectivity_error(check, probe)
+    assert isinstance(outcome, RuntimeError)
+    assert "synthetic" not in str(outcome)
+
+
+async def _capture_connectivity_error(check: Any, probe: AsyncMock) -> BaseException | None:
+    try:
+        await check(probe)
+    except BaseException as exc:
+        return exc
+    return None
 
 
 def test_guard_does_not_depend_on_environment(monkeypatch: pytest.MonkeyPatch) -> None:

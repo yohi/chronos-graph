@@ -111,6 +111,10 @@ def capture_environment(environ: Mapping[str, str]) -> TestEnvironment:
         if value and _is_product_setting(name):
             if name.upper().endswith(("PASSWORD", "KEY")):
                 product_secrets.add(value)
+            elif name.upper() == "NEO4J_AUTH" and "/" in value:
+                _, password = value.split("/", maxsplit=1)
+                if password:
+                    product_secrets.add(password)
             elif url_password := _password_in_url(value):
                 product_secrets.add(url_password)
 
@@ -271,7 +275,14 @@ def approve_destination(host: str, port: int) -> None:
         if not addresses or any(ipaddress.ip_address(a).is_global for a in addresses):
             _approved_names.discard(host)
             raise UnsafeTestTargetError("BLOCKED: the sandbox host resolved to a public address")
-    _approved_addresses.update((address, port) for address in addresses)
+    _approved_addresses.update((_normalize_ip(address), port) for address in addresses)
+
+
+def _normalize_ip(address: str) -> str:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return str(ip)
 
 
 def _may_connect(address: Any) -> bool:
@@ -289,9 +300,8 @@ def _may_connect(address: Any) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:  # connect() 内部で名前解決される宛先
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
-    return (str(ip), port) in _approved_addresses or (
+    normalized_ip = _normalize_ip(host)
+    return (normalized_ip, port) in _approved_addresses or (
         ip.is_loopback and port not in _DATABASE_PORTS
     )
 
@@ -314,8 +324,14 @@ def _audit(event: str, args: tuple[Any, ...]) -> None:
         return
     if event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
         allowed = _may_connect(args[1])
-    elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+    elif event in ("socket.getaddrinfo", "socket.gethostbyname"):
         allowed = _may_resolve(args[0])
+    elif event == "socket.gethostbyaddr":
+        # A numeric address may still trigger a reverse DNS query.
+        allowed = False
+    elif event == "socket.getnameinfo":
+        # CPython's audit event omits flags, so a no-lookup mode cannot be verified.
+        allowed = False
     else:
         return
     if not allowed:
@@ -412,7 +428,7 @@ SELECT current_database()::text AS database,
        pg_has_role(current_user, d.datdba, 'MEMBER') AS owns_database,
        EXISTS (
            SELECT 1 FROM pg_database o
-           WHERE o.oid <> d.oid AND o.datallowconn AND NOT o.datistemplate
+           WHERE o.oid <> d.oid AND o.datallowconn
              AND has_database_privilege(o.oid, 'CONNECT')
        ) AS reaches_other_databases
 FROM pg_database d

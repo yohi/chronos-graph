@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import os
+import select
 import socket
 import subprocess
 import sys
-import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -34,26 +34,26 @@ class Decoy:
     """接続を数えるだけの囮サーバー。"""
 
     def __init__(self) -> None:
-        self.connections = 0
         self._server = socket.create_server(("127.0.0.1", 0))
+        self._server.setblocking(False)
         self.port: int = self._server.getsockname()[1]
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
 
-    def _serve(self) -> None:
-        while True:
+    @property
+    def connections(self) -> int:
+        """受理済み接続と、accept 待ちキューに残る接続を数える。"""
+        count = 0
+        while select.select([self._server], [], [], 0)[0]:
             try:
                 client, _ = self._server.accept()
-            except OSError:
-                return
-            self.connections += 1
-            client.close()
+            except BlockingIOError:
+                break
+            else:
+                count += 1
+                client.close()
+        return count
 
     def close(self) -> None:
-        # close() だけでは accept() 中のスレッドが起きないため shutdown する。
-        self._server.shutdown(socket.SHUT_RDWR)
         self._server.close()
-        self._thread.join(timeout=5)
 
 
 @pytest.fixture
@@ -61,6 +61,19 @@ def decoy() -> Iterator[Decoy]:
     server = Decoy()
     yield server
     server.close()
+
+
+def test_decoy_counts_connections_still_waiting_in_accept_queue() -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.setblocking(False)
+    decoy = Decoy.__new__(Decoy)
+    decoy._server = listener
+
+    try:
+        with socket.create_connection(listener.getsockname()):
+            assert decoy.connections == 1
+    finally:
+        listener.close()
 
 
 def _run_pytest(args: list[str], extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:

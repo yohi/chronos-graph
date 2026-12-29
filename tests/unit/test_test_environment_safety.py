@@ -123,6 +123,7 @@ def test_scrub_covers_every_settings_field() -> None:
             {"DATABASE_URL": f"postgresql://u:{FAKE_SECRET}@db.production.invalid/x"},
         ),
         (safety.neo4j_target, NEO4J_ENV, {"NEO4J_PASSWORD": FAKE_SECRET}),
+        (safety.neo4j_target, NEO4J_ENV, {"NEO4J_AUTH": f"neo4j/{FAKE_SECRET}"}),
         (
             safety.redis_url,
             REDIS_ENV,
@@ -375,6 +376,51 @@ def test_guard_allows_local_test_servers() -> None:
     with socket.create_server(("127.0.0.1", 0)) as server:
         with socket.create_connection(("localhost", server.getsockname()[1]), timeout=5):
             pass
+
+
+def test_approved_ipv6_addresses_use_canonical_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(safety, "_approved_addresses", set())
+    expanded = "0:0:0:0:0:0:0:1"
+
+    safety.approve_destination(expanded, 55432)
+
+    assert safety._may_connect((expanded, 55432))
+    assert safety._may_connect(("::1", 55432))
+
+
+def test_reverse_dns_apis_are_blocked_without_verifiable_no_lookup_flag() -> None:
+    with pytest.raises(safety.TestNetworkBlockedError):
+        socket.gethostbyaddr("127.0.0.1")
+    with pytest.raises(safety.TestNetworkBlockedError):
+        socket.getnameinfo(("127.0.0.1", 5432), 0)
+    with pytest.raises(safety.TestNetworkBlockedError):
+        socket.getnameinfo(("127.0.0.1", 5432), socket.NI_NUMERICHOST)
+
+
+def test_identity_query_checks_connect_access_to_template_databases() -> None:
+    assert "NOT o.datistemplate" not in safety._IDENTITY_QUERY
+    script = Path(__file__).resolve().parents[2] / "docker/postgres/zz-apply-schema.sh"
+    assert "REVOKE CONNECT ON DATABASE template1 FROM PUBLIC" in script.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_neo4j_connectivity_does_not_skip_network_guard() -> None:
+    from tests.integration.test_neo4j_connection import test_neo4j_connectivity
+
+    probe = AsyncMock()
+    probe.ping.side_effect = safety.TestNetworkBlockedError("blocked")
+    with pytest.raises(safety.TestNetworkBlockedError):
+        await test_neo4j_connectivity(probe)
+
+
+@pytest.mark.asyncio
+async def test_redis_connectivity_does_not_skip_network_guard() -> None:
+    from tests.integration.test_redis_connection import test_redis_connectivity
+
+    probe = AsyncMock()
+    probe.ping.side_effect = safety.TestNetworkBlockedError("blocked")
+    with pytest.raises(safety.TestNetworkBlockedError):
+        await test_redis_connectivity(probe)
 
 
 def test_guard_does_not_depend_on_environment(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -86,7 +86,7 @@ def is_network_guard_error(exc: BaseException) -> bool:
 
 
 def is_connection_failure(exc: BaseException) -> bool:
-    """Recognize ordinary transport refusal/timeout without classifying arbitrary errors."""
+    """Recognize transport failures, requiring every grouped attempt to have failed."""
     pending = [exc]
     visited: set[int] = set()
     network_errnos = {
@@ -101,6 +101,10 @@ def is_connection_failure(exc: BaseException) -> bool:
         if id(current) in visited:
             continue
         visited.add(id(current))
+        if isinstance(current, BaseExceptionGroup):
+            return bool(current.exceptions) and all(
+                is_connection_failure(error) for error in current.exceptions
+            )
         if isinstance(current, TimeoutError):
             return True
         if isinstance(current, OSError) and current.errno in network_errnos:

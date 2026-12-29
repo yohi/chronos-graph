@@ -399,15 +399,15 @@ def test_direct_localhost_connection_uses_numeric_loopback(family: int, numeric_
 def test_approved_localhost_database_port_uses_numeric_destination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    port = 65001
-    monkeypatch.setattr(safety, "_DATABASE_PORTS", frozenset({port}))
-    monkeypatch.setattr(safety, "_approved_addresses", set())
-    monkeypatch.setattr(safety, "_approved_names", set())
-    monkeypatch.setattr(safety, "_approved_name_addresses", {})
-
-    safety.approve_destination("localhost", port)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.bind(("127.0.0.1", port))
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        monkeypatch.setattr(safety, "_DATABASE_PORTS", frozenset({port}))
+        monkeypatch.setattr(safety, "_approved_addresses", set())
+        monkeypatch.setattr(safety, "_approved_names", set())
+        monkeypatch.setattr(safety, "_approved_name_addresses", {})
+
+        safety.approve_destination("localhost", port)
         server.listen()
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
@@ -582,8 +582,17 @@ async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
         check = test_redis_connectivity
         redis_refused = RedisConnectionError("synthetic")
         redis_refused.__context__ = ConnectionRefusedError(errno.ECONNREFUSED, "synthetic")
+        both_loopbacks_refused = RedisConnectionError("synthetic")
+        both_loopbacks_refused.__context__ = ExceptionGroup(
+            "all Redis loopback candidates were refused",
+            [
+                ConnectionRefusedError(errno.ECONNREFUSED, "127.0.0.1"),
+                ConnectionRefusedError(errno.ECONNREFUSED, "::1"),
+            ],
+        )
         expected_errors = (
             redis_refused,
+            both_loopbacks_refused,
             RedisTimeoutError("synthetic"),
             ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"),
             TimeoutError("synthetic"),
@@ -608,6 +617,28 @@ async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
     outcome = await _capture_connectivity_error(check, probe)
     assert isinstance(outcome, RuntimeError)
     assert "synthetic" not in str(outcome)
+
+
+@pytest.mark.asyncio
+async def test_redis_connectivity_does_not_skip_when_a_candidate_fails_unexpectedly() -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from tests.integration.test_redis_connection import test_redis_connectivity
+
+    error = RedisConnectionError("synthetic")
+    error.__context__ = ExceptionGroup(
+        "Redis connection candidates failed",
+        [
+            ConnectionRefusedError(errno.ECONNREFUSED, "127.0.0.1"),
+            ValueError("unexpected candidate failure"),
+        ],
+    )
+    probe = AsyncMock()
+    probe.ping.side_effect = error
+
+    outcome = await _capture_connectivity_error(test_redis_connectivity, probe)
+
+    assert isinstance(outcome, RuntimeError)
 
 
 @pytest.mark.asyncio

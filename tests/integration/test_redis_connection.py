@@ -19,9 +19,12 @@ async def test_redis_connectivity(redis_probe):
             raise safety.TestNetworkBlockedError(
                 "BLOCKED: Redis connection was rejected by the test network guard"
             ) from None
+        redis_connection_failed = isinstance(exc, RedisConnectionError) and (
+            safety.is_connection_failure(exc)
+        )
         if (
             isinstance(exc, RedisTimeoutError)
-            or (isinstance(exc, RedisConnectionError) and safety.is_connection_failure(exc))
+            or redis_connection_failed
             or isinstance(exc, (ConnectionRefusedError, TimeoutError))
         ):
             pytest.skip(f"NOT_RUN: Redis not reachable ({type(exc).__name__})")

@@ -6,7 +6,7 @@ integration テストは、さらに OS レベルの隔離(loopback 以外の経
 監査フックは Python の外側の通信を止められず、単独では隔離の保証にならないため。
 
 1. 資格情報: ``TEST_*`` だけを読み、製品用の環境変数と ``.env`` は pytest 起動直後に無効化する。
-2. 通信: Python の監査フックで、許可していない宛先への DNS 解決と接続を通信前に拒否する。
+2. 通信: 標準 socket API の wrapper で C resolver 前に宛先を検証し、監査フックでも拒否する。
 3. DB: 管理者が付けた使い捨てマーカーと、低権限ロールの両方を確認できた接続だけを使う。
 
 例外メッセージには変数名と理由だけを載せ、接続先や資格情報の値は載せない。
@@ -413,8 +413,11 @@ def _guard_socket_address(address: Any, family: int) -> Any:
                 == (6 if family == socket.AF_INET6 else 4)
                 and _may_connect((candidate, port))
             }
-            if candidates:
-                address = (sorted(candidates)[0], *address[1:])
+            if not candidates:
+                raise TestNetworkBlockedError(
+                    "BLOCKED: hostname has no approved address for this socket family"
+                )
+            address = (sorted(candidates)[0], *address[1:])
     if not _may_connect(address):
         raise TestNetworkBlockedError("BLOCKED: socket destination is not an approved test host")
     return address

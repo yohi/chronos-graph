@@ -399,20 +399,58 @@ def test_direct_localhost_connection_uses_numeric_loopback(family: int, numeric_
 def test_approved_localhost_database_port_uses_numeric_destination(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    port = 65001
+    monkeypatch.setattr(safety, "_DATABASE_PORTS", frozenset({port}))
     monkeypatch.setattr(safety, "_approved_addresses", set())
     monkeypatch.setattr(safety, "_approved_names", set())
     monkeypatch.setattr(safety, "_approved_name_addresses", {})
 
-    safety.approve_destination("localhost", 5432)
+    safety.approve_destination("localhost", port)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
-        server.bind(("127.0.0.1", 5432))
+        server.bind(("127.0.0.1", port))
         server.listen()
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
-            client.connect(("localhost", 5432))
+            client.connect(("localhost", port))
             assert client.getpeername()[0] == "127.0.0.1"
             connection, _ = server.accept()
             connection.close()
+
+
+@pytest.mark.parametrize(
+    ("family", "approved_address"),
+    [(socket.AF_INET6, "127.0.0.1"), (socket.AF_INET, "::1")],
+)
+def test_localhost_database_port_fails_closed_without_family_match(
+    monkeypatch: pytest.MonkeyPatch, family: int, approved_address: str
+) -> None:
+    port = 65002
+    monkeypatch.setattr(safety, "_DATABASE_PORTS", frozenset({port}))
+    monkeypatch.setattr(safety, "_approved_addresses", {(approved_address, port)})
+
+    with pytest.raises(safety.TestNetworkBlockedError):
+        safety._guard_socket_address(("localhost", port), family)
+
+
+def test_localhost_database_port_allows_each_explicitly_approved_family(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    port = 65003
+    monkeypatch.setattr(safety, "_DATABASE_PORTS", frozenset({port}))
+    monkeypatch.setattr(
+        safety,
+        "_approved_addresses",
+        {("127.0.0.1", port), ("::1", port)},
+    )
+
+    assert safety._guard_socket_address(("localhost", port), socket.AF_INET) == (
+        "127.0.0.1",
+        port,
+    )
+    assert safety._guard_socket_address(("localhost", port), socket.AF_INET6) == (
+        "::1",
+        port,
+    )
 
 
 def test_approved_sandbox_hostname_is_replaced_by_verified_numeric_address(
@@ -506,7 +544,12 @@ async def test_connectivity_blocks_guard_in_nested_exception_chain(backend: str)
     guard_error = safety.TestNetworkBlockedError("synthetic private address")
     middle = RuntimeError("synthetic credential")
     middle.__context__ = guard_error
-    wrapped = RuntimeError("synthetic private address and credential")
+    if backend == "redis":
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        wrapped: BaseException = RedisConnectionError("synthetic private address and credential")
+    else:
+        wrapped = RuntimeError("synthetic private address and credential")
     wrapped.__cause__ = middle
     probe = AsyncMock()
     probe.ping.side_effect = wrapped
@@ -537,8 +580,10 @@ async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
         from tests.integration.test_redis_connection import test_redis_connectivity
 
         check = test_redis_connectivity
+        redis_refused = RedisConnectionError("synthetic")
+        redis_refused.__context__ = ConnectionRefusedError(errno.ECONNREFUSED, "synthetic")
         expected_errors = (
-            RedisConnectionError("synthetic"),
+            redis_refused,
             RedisTimeoutError("synthetic"),
             ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"),
             TimeoutError("synthetic"),
@@ -561,6 +606,27 @@ async def test_connectivity_skips_only_expected_failures(backend: str) -> None:
     probe = AsyncMock()
     probe.ping.side_effect = ValueError("unexpected synthetic failure")
     outcome = await _capture_connectivity_error(check, probe)
+    assert isinstance(outcome, RuntimeError)
+    assert "synthetic" not in str(outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", [None, ValueError("synthetic private detail")])
+async def test_redis_connection_error_without_transport_cause_fails_safely(
+    cause: BaseException | None,
+) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from tests.integration.test_redis_connection import test_redis_connectivity
+
+    wrapped = RedisConnectionError("synthetic credential")
+    if cause is not None:
+        wrapped.__cause__ = cause
+    probe = AsyncMock()
+    probe.ping.side_effect = wrapped
+
+    outcome = await _capture_connectivity_error(test_redis_connectivity, probe)
+
     assert isinstance(outcome, RuntimeError)
     assert "synthetic" not in str(outcome)
 

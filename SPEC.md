@@ -2404,7 +2404,7 @@ reads the environment. If it cannot be established, pytest does not start.
 | OS isolation | Every test under tests/integration/ stops before it starts unless loopback is the only active interface in the network namespace. This is read from the kernel, not from an environment variable. |
 | Credentials | Read only TEST_DB_{HOST,PORT,NAME,USER,PASSWORD}, TEST_NEO4J_{URI,USER,PASSWORD} and TEST_REDIS_URL, with no fallback or default. Remove every Settings variable, libpq PG* and DATABASE_URL from the process, and disable .env. Reject a test password that equals a product one. |
 | Destination | Before creating a client, accept only loopback, an absolute UNIX socket directory, or host.docker.internal when OPENSANDBOX=1. Accept only *_test databases, bolt:// and redis:// with a non-zero DB. |
-| Network | A Python audit hook rejects DNS lookups and connections to other addresses before any packet is sent. Known DB ports on loopback also need an approved target, because they may be tunnels. |
+| Network | The standard Python socket wrapper validates or converts hostname destinations before the C resolver; the audit hook also rejects explicit DNS lookups and unapproved resolved addresses. Known DB ports on loopback need an approved target, because they may be tunnels. |
 | Database identity | Every pooled connection, and again immediately before TRUNCATE, must have the admin-owned marker comment and a restricted role: no superuser-like attribute, no pg_* membership, not the database owner, no CONNECT on other databases. |
 
 - Missing TEST_* settings skip with NOT_RUN. An unverified or unreachable
@@ -2412,9 +2412,10 @@ reads the environment. If it cannot be established, pytest does not start.
 - Messages name variables and reasons, never values.
 - Neo4j and Redis have no disposable-database marker, so fixtures expose only a
   connectivity probe without write access. Supabase has no integration target.
-- The audit hook alone is not network isolation: native code and non-Python
-  subprocesses bypass it. OS isolation is the layer that stops them, so unit
-  tests, which do not require it, have only the hook and the credential layer.
+- The Python socket wrapper and audit hook are not network isolation: native
+  code, direct `_socket` use and non-Python subprocesses can bypass them. OS
+  isolation is the layer that stops those paths; integration tests still require
+  a loopback-only namespace.
 - A loopback-only namespace still shares mounted UNIX sockets. Do not mount
   docker.sock or a host database socket into the test environment.
 

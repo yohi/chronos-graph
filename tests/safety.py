@@ -430,6 +430,26 @@ def _guard_socket_address(address: Any, family: int) -> Any:
     return address
 
 
+def _guard_bind_address(address: Any, family: int) -> Any:
+    """Allow wildcard/numeric bind addresses without relaxing outbound checks."""
+    if isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str):
+        host = address[0]
+        if host in ("", "0.0.0.0", "::"):  # noqa: S104 - wildcard bind is intentional here
+            return address
+        if host == "localhost":
+            host = "::1" if family == socket.AF_INET6 else "127.0.0.1"
+            address = (host, *address[1:])
+        else:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError as exc:
+                raise TestNetworkBlockedError(
+                    "BLOCKED: socket bind hostname is not an approved numeric address"
+                ) from exc
+        return address
+    return _guard_socket_address(address, family)
+
+
 class _GuardedSocket(_Socket):
     """Validate address arguments before CPython's C resolver is entered."""
 
@@ -440,7 +460,7 @@ class _GuardedSocket(_Socket):
         return super().connect_ex(_guard_socket_address(address, self.family))
 
     def bind(self, address: Any) -> None:
-        return super().bind(_guard_socket_address(address, self.family))
+        return super().bind(_guard_bind_address(address, self.family))
 
     def sendto(self, data: Any, *args: Any) -> int:
         if len(args) == 1:

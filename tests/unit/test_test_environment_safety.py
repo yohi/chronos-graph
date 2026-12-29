@@ -363,6 +363,19 @@ def test_socket_guard_blocks_ipv6_udp_and_postgres_unix_socket() -> None:
         sock.connect("/nonexistent/.s.PGSQL.5432")
 
 
+@pytest.mark.parametrize(
+    ("family", "host"),
+    [
+        (socket.AF_INET, ""),
+        (socket.AF_INET, "0.0.0.0"),  # noqa: S104 - verifies the intentional wildcard bind
+        (socket.AF_INET6, "::"),
+    ],
+)
+def test_socket_guard_allows_wildcard_bind(family: int, host: str) -> None:
+    with socket.socket(family, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+
+
 @pytest.mark.parametrize("operation", ["connect", "connect_ex", "sendto", "sendmsg", "bind"])
 def test_socket_guard_rejects_hostname_before_resolution(operation: str) -> None:
     hostname = "unapproved.invalid"

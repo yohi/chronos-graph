@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.4.0](https://github.com/yohi/chronos-graph/compare/v3.3.1...v3.4.0) (2026-12-30)
+
+
+### Features
+
+* memory_type検索と有界グラフ探索を実装 ([#394](https://github.com/yohi/chronos-graph/issues/394)) ([88014b8](https://github.com/yohi/chronos-graph/commit/88014b8dd95d92a6a2d84038db9717c8d62b1ef8))
+
+
+### Bug Fixes
+
+* **test:** prevent integration tests from accessing production databases ([#391](https://github.com/yohi/chronos-graph/issues/391)) ([18db9a7](https://github.com/yohi/chronos-graph/commit/18db9a7a646dbe633c66b34ca75bfeb8c845f6f7))
+* **test:** 本番環境への接続を防止 ([#393](https://github.com/yohi/chronos-graph/issues/393)) ([0ce6d6e](https://github.com/yohi/chronos-graph/commit/0ce6d6eb68897613ca09f41a23b1a5b46f932505))
+
 ## [3.3.1](https://github.com/yohi/chronos-graph/compare/v3.3.0...v3.3.1) (2026-12-10)
 
 

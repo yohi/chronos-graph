@@ -1,0 +1,6 @@
+# 削除済みの tests/unit/test_mcp_gateway.py にあった、秘密の検出を試すための偽の値
+671e2b68d196ddbf0c24e9b704ffef1705122568:tests/unit/test_mcp_gateway.py:aws-access-token:1725
+aeb019e05634621273e22726f34d5b697eae89bc:tests/unit/test_mcp_gateway.py:generic-api-key:2083
+aeb019e05634621273e22726f34d5b697eae89bc:tests/unit/test_mcp_gateway.py:generic-api-key:2307
+6ecc62b5efdf6fc111d342ed31e3dbb20eab363a:tests/unit/test_mcp_gateway.py:aws-access-token:1527
+6ecc62b5efdf6fc111d342ed31e3dbb20eab363a:tests/unit/test_mcp_gateway.py:generic-api-key:1509

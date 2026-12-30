@@ -9,87 +9,103 @@ on:
   # push は master のみに限定して masters を二重実行しない。
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  baseline:
+    uses: yohi/.github/.github/workflows/common-baseline.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+
+  quality:
+    uses: yohi/.github/.github/workflows/common-ci-python-uv.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+    with:
+      python_version: "3.12"
+      commands: |
+        uv sync --locked --extra all
+        uv run --locked --extra all ruff check src/ tests/
+        uv run --locked --extra all ruff format --check src/ tests/
+        uv run --locked --extra all mypy src/
+
   test:
     runs-on: ubuntu-latest
-
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
+          persist-credentials: false
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
         with:
           enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.12
-
-      - name: Install dependencies
-        run: uv sync --extra all --dev
-
-      - name: Run Semgrep
+      - name: Install Python dependencies
         run: |
-          uv run semgrep --config auto --error .
+          uv python install 3.12
+          uv sync --locked --extra all
+      - name: Run Python unit tests
+        run: uv run --locked --extra all pytest tests/unit tests/test_chronos_shared -v --cov=src/context_store --cov-report=xml
+        env:
+          OPENAI_API_KEY: sk-dummy-key-for-ci-validation
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 20
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 9
+      - name: Lint and test frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run lint
+          pnpm run test:unit --coverage
+      - name: Stage coverage
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          test -s coverage.xml
+          test -s frontend/coverage/lcov.info
+          dest="$RUNNER_TEMP/coverage-report"
+          mkdir -p "$dest"
+          cp coverage.xml "$dest/coverage.xml"
+          sed 's#^SF:#SF:frontend/#' frontend/coverage/lcov.info > "$dest/lcov.info"
+          printf '%s\n' "$EXPECTED_SHA" > "$dest/source-sha.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: coverage-report
+          path: ${{ runner.temp }}/coverage-report
+          if-no-files-found: error
 
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@c07df6fec6fa692e6fd1200d50aaa1fdd66f03c8
         with:
-          scan-type: 'config'
+          scan-type: config
           hide-progress: false
-          format: 'table'
-          exit-code: '1'
+          format: table
+          exit-code: "1"
           ignore-unfixed: true
-          severity: 'CRITICAL,HIGH'
+          severity: CRITICAL,HIGH
 
-      - name: Run ruff check
-        run: uv run ruff check src/ tests/
+  codecov-python:
+    needs: test
+    uses: yohi/.github/.github/workflows/common-codecov.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+    with:
+      report_file: coverage.xml
+      enable_pull_request: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-      - name: Run ruff format check
-        run: uv run ruff format --check src/ tests/
-
-      - name: Run mypy
-        run: uv run mypy src/
-
-      - name: Run unit tests
-        run: uv run pytest tests/unit tests/test_chronos_shared -v --cov=src/context_store --cov-report=xml
-        env:
-          OPENAI_API_KEY: sk-dummy-key-for-ci-validation
-
-      - name: Install Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 20
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
-        with:
-          version: 9
-
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: pnpm install
-
-      - name: Run frontend lint
-        working-directory: frontend
-        run: pnpm run lint
-
-      - name: Run frontend unit tests
-        working-directory: frontend
-        run: pnpm run test:unit -- --coverage
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          files: ./coverage.xml,./frontend/coverage/lcov.info
-          fail_ci_if_error: false
-
-      - name: SonarCloud Scan
-        # nosemgrep: generic.secrets.security.detected-sonarqube-docs-api-key.detected-sonarqube-docs-api-key
-        uses: SonarSource/sonarcloud-github-action@ba3875ecf642b2129de2b589510c81a8b53dbf4e
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+  codecov-frontend:
+    needs: test
+    uses: yohi/.github/.github/workflows/common-codecov.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+    with:
+      report_file: lcov.info
+      enable_pull_request: true
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}

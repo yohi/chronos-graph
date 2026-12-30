@@ -5,7 +5,14 @@
       "include-component-in-tag": false,
       "include-v-in-tag": true,
       "draft": false,
-      "prerelease": false
+      "prerelease": false,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='context-store-mcp')].version"
+        }
+      ]
     }
   }
 }

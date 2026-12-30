@@ -54,6 +54,24 @@ jobs:
           curl --fail --location --retry 3 "$ARCHIVE_URL" --output "$ARCHIVE_NAME"
           sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
 
+      # 起動確認はロックしていない依存のコードを実行するため、成果物は先に受け渡す。
+      - name: Stage release assets
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-package
+          cp dist/*.whl dist/*.tar.gz chronos-graph-*.tar.gz.sha256 release-package/
+          assets=$(cd release-package && printf '%s\n' * | jq -R . | jq -sc .)
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-package
+          path: release-package
+          if-no-files-found: error
+          overwrite: true
+
       - name: Smoke test uvx install from release tarball
         env:
           UV_PYTHON: "3.12"
@@ -83,22 +101,6 @@ jobs:
             cat /tmp/context-store-stderr.log
             exit "$exit_code"
           fi
-
-      - name: Stage release assets
-        id: stage
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p release-package
-          cp dist/*.whl dist/*.tar.gz chronos-graph-*.tar.gz.sha256 release-package/
-          assets=$(cd release-package && printf '%s\n' * | jq -R . | jq -sc .)
-          echo "assets=$assets" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: release-package
-          path: release-package
-          if-no-files-found: error
 
   assets:
     needs: [release, build]

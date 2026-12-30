@@ -271,23 +271,21 @@ class PostgresStorageAdapter:
         if memory_type is not None:
             # An HNSW scan filters only after picking its approximate neighbours,
             # which can drop every row of a rare type. Filter first, then rank exactly.
-            project_filter = "AND project = $4" if project is not None else ""
-            sql = f"""
+            sql = """
                 WITH candidates AS MATERIALIZED (
                     SELECT id, embedding <=> $1::vector AS distance
                     FROM memories
                     WHERE archived_at IS NULL AND embedding IS NOT NULL
-                      AND memory_type = $3 {project_filter}
+                      AND memory_type = $3
+                      AND ($4::text IS NULL OR project = $4)
                 )
                 SELECT m.*, 1 - c.distance AS score
                 FROM candidates c
                 JOIN memories m ON m.id = c.id
                 ORDER BY c.distance, m.id
                 LIMIT $2
-            """  # noqa: S608
-            params = (embedding_str, top_k, memory_type)
-            if project is not None:
-                params = (*params, project)
+            """
+            params = (embedding_str, top_k, memory_type, project)
         elif project is not None:
             sql = """
                 SELECT *, 1 - (embedding <=> $1::vector) AS score
@@ -327,20 +325,16 @@ class PostgresStorageAdapter:
         memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Full-text keyword search using pg_bigm LIKE."""
-        params: list[Any] = [f"%{query}%", top_k]
-        conditions = ["archived_at IS NULL", "content LIKE $1"]
-        if project is not None:
-            params.append(project)
-            conditions.append(f"project = ${len(params)}")
-        if memory_type is not None:
-            params.append(memory_type)
-            conditions.append(f"memory_type = ${len(params)}")
-        sql = f"""
+        params = (f"%{query}%", top_k, project, memory_type)
+        sql = """
             SELECT *, 1.0 AS score
             FROM memories
-            WHERE {" AND ".join(conditions)}
+            WHERE archived_at IS NULL
+              AND content LIKE $1
+              AND ($3::text IS NULL OR project = $3)
+              AND ($4::text IS NULL OR memory_type = $4)
             LIMIT $2
-        """  # noqa: S608
+        """
 
         async with self._pool.acquire() as conn:
             records = await conn.fetch(sql, *params)

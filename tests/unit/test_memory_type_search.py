@@ -15,6 +15,7 @@ import pytest_asyncio
 from context_store.ingestion.adapters import RawContent
 from context_store.ingestion.classifier import Classifier
 from context_store.models.memory import MemoryType, SourceType
+from context_store.models.search import SearchStrategy
 from context_store.storage.postgres import PostgresStorageAdapter
 from context_store.storage.protocols import StorageError
 from context_store.storage.supabase import SupabaseStorageAdapter
@@ -89,8 +90,15 @@ async def test_type_filter_preserves_relative_ranking(env: Env) -> None:
     for i, similarity in enumerate((0.95, 0.8, 0.6)):
         expected.append(await env.add(f"memo {i}", similarity=similarity))
         await env.add(f"noise {i}", similarity=similarity, memory_type=MemoryType.EPISODIC)
-    unfiltered = [i for i in ids(await env.pipeline.search("q", project="p")) if i in expected]
-    filtered = ids(await env.orchestrator.search("q", project="p", memory_type="semantic"))
+    strategy = SearchStrategy(vector_weight=0.7, keyword_weight=0.3, graph_weight=0)
+    unfiltered = [
+        i
+        for i in ids(await env.pipeline.search("q", project="p", strategy=strategy))
+        if i in expected
+    ]
+    filtered = ids(
+        await env.pipeline.search("q", project="p", strategy=strategy, memory_type="semantic")
+    )
     assert filtered == unfiltered == expected
 
 
@@ -198,23 +206,26 @@ async def test_postgres_filters_type_inside_query(project: str | None) -> None:
     adapter = _postgres(conn)
     await adapter.vector_search([0.1], top_k=7, project=project, memory_type="semantic")
     await adapter.keyword_search("q", top_k=7, project=project, memory_type="semantic")
-    for call in conn.fetch.await_args_list:
+    for index, call in enumerate(conn.fetch.await_args_list):
         sql, *params = call.args
         position = params.index("semantic") + 1
         assert f"memory_type = ${position}" in sql
         assert sql.index("memory_type =") < sql.index("LIMIT")
-        assert ("project = $" in sql) is (project is not None)
+        project_position = 4 if index == 0 else 3
+        assert f"project = ${project_position}" in sql
+        assert params[project_position - 1] == project
     # HNSW の近似候補に後段フィルタが掛かると稀な種別が欠落するため、先に絞り込む。
     assert "MATERIALIZED" in conn.fetch.await_args_list[0].args[0]
 
 
 @pytest.mark.asyncio
-async def test_postgres_query_is_unchanged_without_type() -> None:
+async def test_postgres_query_disables_type_filter_when_type_is_omitted() -> None:
     conn = SimpleNamespace(fetch=AsyncMock(return_value=[]))
     adapter = _postgres(conn)
     await adapter.vector_search([0.1], top_k=7)
     await adapter.keyword_search("q", top_k=7)
-    assert all("memory_type" not in c.args[0] for c in conn.fetch.await_args_list)
+    assert "memory_type" not in conn.fetch.await_args_list[0].args[0]
+    assert conn.fetch.await_args_list[1].args[-1] is None
 
 
 def _supabase(rpc_execute: AsyncMock) -> tuple[SupabaseStorageAdapter, MagicMock, MagicMock]:

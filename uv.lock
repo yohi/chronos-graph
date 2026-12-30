@@ -503,7 +503,7 @@ requires-dist = [
     { name = "context-store-mcp", extras = ["embedding-local"], marker = "extra == 'remote'" },
     { name = "context-store-mcp", extras = ["storage-postgres", "storage-supabase", "embedding-local", "embedding-openai", "embedding-litellm", "dashboard"], marker = "extra == 'all'" },
     { name = "fastapi", marker = "extra == 'dashboard'", specifier = ">=0.115.0" },
-    { name = "filelock", specifier = ">=3.13.0" },
+    { name = "filelock", specifier = ">=3.13.0,<3.29.5" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "importlib-resources", specifier = ">=6.0.0" },
     { name = "litellm", specifier = ">=1.89.0" },

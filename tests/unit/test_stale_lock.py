@@ -46,3 +46,26 @@ def test_fresh_lock_not_removed(tmp_path):
             our_lock.acquire(timeout=0.1)
     finally:
         real_lock.release()
+
+
+def test_idle_lock_file_does_not_allow_double_acquisition(tmp_path):
+    """A lock file left behind by an earlier use must not let two holders in."""
+    lock_path = tmp_path / "test.lock"
+    stale_timeout = 600
+
+    with StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout):
+        pass
+    if lock_path.exists():
+        # Age the leftover file to just under the stale threshold.
+        almost_stale = time.time() - (stale_timeout - 1)
+        os.utime(lock_path, (almost_stale, almost_stale))
+
+    holder = StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout)
+    holder.acquire()
+    try:
+        time.sleep(1.5)
+        other = StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout)
+        with pytest.raises(filelock.Timeout):
+            other.acquire(timeout=0.3)
+    finally:
+        holder.release()

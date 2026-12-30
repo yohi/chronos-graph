@@ -9,32 +9,29 @@ permissions:
   contents: read
 
 jobs:
-  release-please:
-    runs-on: ubuntu-latest
+  release:
     permissions:
       contents: write
       pull-requests: write
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - uses: googleapis/release-please-action@c3fc4de07084f75a2b61a5b933069bda6edf3d5c # v4
-        id: release
-        with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-          target-branch: master
+      issues: read
+    uses: yohi/.github/.github/workflows/common-release-please.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+    with:
+      label_driven: false
 
-  build-and-publish:
-    needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
+  build:
+    needs: release
+    if: >-
+      ${{ !cancelled() && needs.release.result == 'success' &&
+      needs.release.outputs.release_created == 'true' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      assets: ${{ steps.stage.outputs.assets }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release.outputs.tag_name }}
           persist-credentials: false
 
       - name: Install uv
@@ -48,16 +45,7 @@ jobs:
       - name: Build package
         run: uv build
 
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-please.outputs.tag_name }}
-        run: gh release upload "$TAG" dist/*
-
-      - name: Publish source archive checksum
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-please.outputs.tag_name }}
+      - name: Create source archive checksum
         run: |
           set -euo pipefail
           COMMIT_SHA="$(git rev-parse HEAD)"
@@ -65,12 +53,11 @@ jobs:
           ARCHIVE_URL="https://github.com/${GITHUB_REPOSITORY}/archive/${COMMIT_SHA}.tar.gz"
           curl --fail --location --retry 3 "$ARCHIVE_URL" --output "$ARCHIVE_NAME"
           sha256sum "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
-          gh release upload "$TAG" "${ARCHIVE_NAME}.sha256"
 
       - name: Smoke test uvx install from release tarball
         env:
           UV_PYTHON: "3.12"
-          TAG: ${{ needs.release-please.outputs.tag_name }}
+          TAG: ${{ needs.release.outputs.tag_name }}
         run: |
           set +e
           timeout 300s uvx --from "context-store-mcp[all] @ https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz" context-store \
@@ -96,3 +83,36 @@ jobs:
             cat /tmp/context-store-stderr.log
             exit "$exit_code"
           fi
+
+      - name: Stage release assets
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-package
+          cp dist/*.whl dist/*.tar.gz chronos-graph-*.tar.gz.sha256 release-package/
+          assets=$(cd release-package && printf '%s\n' * | jq -R . | jq -sc .)
+          echo "assets=$assets" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-package
+          path: release-package
+          if-no-files-found: error
+
+  assets:
+    needs: [release, build]
+    if: >-
+      ${{ !cancelled() && needs.release.result == 'success' &&
+      needs.build.result == 'success' }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        asset: ${{ fromJSON(needs.build.outputs.assets) }}
+    uses: yohi/.github/.github/workflows/common-release-assets.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
+    with:
+      tag: ${{ needs.release.outputs.tag_name }}
+      artifact_name: release-package
+      asset_file: ${{ matrix.asset }}

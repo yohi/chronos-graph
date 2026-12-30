@@ -6,7 +6,94 @@ from uuid import UUID
 import pytest
 
 from context_store.models.graph import Edge, GraphResult
-from context_store.retrieval.graph_traversal import GraphTraversal
+from context_store.retrieval.graph_traversal import GraphTraversal, _ScopedSearch
+
+
+class _ExpansionAdapter:
+    def __init__(self, edges: list[Edge]) -> None:
+        self.edges = edges
+
+    async def expand_edges(
+        self,
+        node_ids: list[str],
+        edge_types: list[str],
+        *,
+        limit_per_node: int,
+        timeout_seconds: float,
+    ) -> list[Edge]:
+        del limit_per_node, timeout_seconds
+        return [
+            edge
+            for edge in self.edges
+            if edge.from_id in node_ids and (not edge_types or edge.edge_type in edge_types)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_propagates_all_seed_origins() -> None:
+    first, second, middle = "first", "second", "middle"
+    adapter = _ExpansionAdapter(
+        [
+            Edge(from_id=first, to_id=middle, edge_type="LINKS"),
+            Edge(from_id=second, to_id=middle, edge_type="LINKS"),
+            Edge(from_id=middle, to_id=first, edge_type="LINKS"),
+        ]
+    )
+    traversal = GraphTraversal(adapter, max_physical_hops=4)  # type: ignore[arg-type]
+
+    result = await traversal.traverse_scoped(
+        [first, second], ["LINKS"], 2, lambda node_ids: _all_in_scope(node_ids)
+    )
+
+    assert {node["id"] for node in result.nodes} == {first, middle}
+
+
+async def _all_in_scope(node_ids: list[str]) -> set[str]:
+    return set(node_ids)
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_does_not_truncate_at_hop_limit_without_outgoing_edges() -> None:
+    adapter = _ExpansionAdapter([Edge(from_id="seed", to_id="leaf", edge_type="LINKS")])
+    traversal = GraphTraversal(adapter, max_physical_hops=1)  # type: ignore[arg-type]
+
+    result = await traversal.traverse_scoped(["seed"], ["LINKS"], 2, _all_in_scope)
+
+    assert result.truncated is False
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_keeps_timeout_from_scope_check() -> None:
+    adapter = _ExpansionAdapter([Edge(from_id="seed", to_id="leaf", edge_type="LINKS")])
+    traversal = GraphTraversal(adapter, max_physical_hops=3)  # type: ignore[arg-type]
+
+    async def timeout_scope_check(node_ids: list[str]) -> set[str]:
+        raise TimeoutError("scope read timed out")
+
+    result = await traversal.traverse_scoped(["seed"], ["LINKS"], 2, timeout_scope_check)
+
+    assert result.timeout is True
+    assert result.truncated is False
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_expands_node_after_shorter_physical_route_is_found() -> None:
+    adapter = _ExpansionAdapter([Edge(from_id="high", to_id="N", edge_type="LINKS")])
+    traversal = GraphTraversal(adapter, max_physical_hops=3)  # type: ignore[arg-type]
+    search = _ScopedSearch(traversal, adapter, ["high", "low"], ["LINKS"], _all_in_scope)
+    search._hops.update({"high": 2, "low": 0})
+    reached = await search._visit(
+        [
+            Edge(from_id="high", to_id="N", edge_type="LINKS"),
+            Edge(from_id="low", to_id="N", edge_type="LINKS"),
+        ],
+        1,
+    )
+    search._adapter.edges.append(Edge(from_id="N", to_id="Y", edge_type="LINKS"))
+    expanded = await search._expand(reached, last=False)
+    await search._visit(expanded, 2)
+
+    assert "Y" in {node["id"] for node in search.result(timed_out=False).nodes}
 
 
 @pytest.fixture

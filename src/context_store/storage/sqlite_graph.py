@@ -511,7 +511,11 @@ class SQLiteGraphAdapter:
                             """  # noqa: S608
                             params = [*chunk, *edge_types, limit_per_node]
                             async with conn.execute(sql, params) as cursor:
-                                rows = await cursor.fetchall()
+                                try:
+                                    rows = await cursor.fetchall()
+                                except (TimeoutError, asyncio.CancelledError):
+                                    ctx.interrupt()
+                                    raise
                             edges.extend(
                                 Edge(
                                     from_id=row["from_id"],

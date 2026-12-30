@@ -178,10 +178,10 @@ class _ScopedSearch:
         self._seeds = set(seed_ids)
         self._depth = dict.fromkeys(seed_ids, 0)
         self._hops = dict.fromkeys(seed_ids, 0)
-        # ノードを最初に発見した探索の起点 seed
-        self._origin = {seed: seed for seed in seed_ids}
+        self._origins = {seed: {seed} for seed in seed_ids}
         self._reached: dict[str, int] = {}
         self._edges: list[Edge] = []
+        self._edge_keys: set[tuple[str, str, str]] = set()
         self._truncated = False
 
     async def run(self, max_depth: int) -> None:
@@ -206,20 +206,13 @@ class _ScopedSearch:
             if edge_types and SUPERSEDES not in edge_types:
                 return []
             edge_types = [SUPERSEDES]
-        allowed = [n for n in node_ids if self._hops[n] < self._limits.max_physical_hops]
-        if len(allowed) < len(node_ids):
-            self._truncated = True
-            logger.warning(
-                "Physical hops limit (%d) reached during graph traversal.",
-                self._limits.max_physical_hops,
-            )
-        if not allowed:
+        if not node_ids:
             return []
 
         fanout = self._limits.fanout_limit
         try:
             found = await self._adapter.expand_edges(
-                allowed,
+                node_ids,
                 edge_types,
                 # 上限を超えたことを検出するため 1 件多く取得する
                 limit_per_node=fanout + 1,
@@ -237,17 +230,33 @@ class _ScopedSearch:
             used[edge.from_id] = used.get(edge.from_id, 0) + 1
             if used[edge.from_id] > fanout:
                 self._truncated = True
+            elif self._hops[edge.from_id] >= self._limits.max_physical_hops:
+                self._truncated = True
             else:
                 edges.append(edge)
+        if self._truncated:
+            logger.warning(
+                "Traversal limit reached (fanout=%d, physical_hops=%d).",
+                fanout,
+                self._limits.max_physical_hops,
+            )
         return edges
 
     async def _visit(self, edges: list[Edge], depth: int) -> list[str]:
         """エッジの終点を深さ depth で訪問し、新しく訪問したノードを返す。"""
         unseen = list(dict.fromkeys(e.to_id for e in edges if e.to_id not in self._depth))
-        in_scope = await self._keep_in_scope(unseen) if unseen else set()
+        try:
+            in_scope = await self._keep_in_scope(unseen) if unseen else set()
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            logger.warning("Graph scope check failed: %s", type(exc).__name__, exc_info=True)
+            raise GraphUnavailableError(type(exc).__name__) from exc
+
         added: list[str] = []
         for edge in edges:
             target = edge.to_id
+            source_origins = self._origins[edge.from_id]
             if target not in self._depth:
                 if target not in in_scope:
                     continue
@@ -256,13 +265,35 @@ class _ScopedSearch:
                     continue
                 self._depth[target] = depth
                 self._hops[target] = self._hops[edge.from_id] + 1
-                self._origin[target] = self._origin[edge.from_id]
+                self._origins[target] = set(source_origins)
                 self._reached[target] = depth
                 added.append(target)
-            elif target in self._seeds and self._origin[edge.from_id] != target:
-                self._reached.setdefault(target, depth)
-            self._edges.append(edge)
-        return added
+            else:
+                origins = self._origins[target]
+                origins_added = source_origins - origins
+                if origins_added:
+                    origins.update(origins_added)
+                    added.append(target)
+
+                if target not in self._seeds:
+                    candidate_hops = self._hops[edge.from_id] + 1
+                    if depth < self._depth[target] or (
+                        depth == self._depth[target] and candidate_hops < self._hops[target]
+                    ):
+                        self._depth[target] = depth
+                        self._hops[target] = candidate_hops
+                        self._reached[target] = depth
+                        if target not in added:
+                            added.append(target)
+
+            if target in self._seeds and any(origin != target for origin in source_origins):
+                self._reached[target] = min(self._reached.get(target, depth), depth)
+
+            key = (edge.from_id, edge.to_id, edge.edge_type)
+            if key not in self._edge_keys:
+                self._edge_keys.add(key)
+                self._edges.append(edge)
+        return list(dict.fromkeys(added))
 
     def result(self, *, timed_out: bool) -> GraphResult:
         nodes: list[dict[str, object]] = [

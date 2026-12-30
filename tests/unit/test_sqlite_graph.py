@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -64,6 +66,62 @@ class TestCreateNode:
         result = await adapter.traverse(["node-meta"], [], depth=0)
         node = next(n for n in result.nodes if n["id"] == "node-meta")
         assert node["label"] == "Memory"
+
+
+@pytest.mark.asyncio
+async def test_expand_edges_interrupts_before_cursor_cleanup_on_cancellation(
+    tmp_db_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from context_store.storage.sqlite_graph import SafeSqliteInterruptCtx
+
+    events: list[str] = []
+    fetch_started = asyncio.Event()
+
+    class Cursor:
+        async def __aenter__(self) -> "Cursor":
+            return self
+
+        async def fetchall(self) -> list[object]:
+            fetch_started.set()
+            await asyncio.Event().wait()
+            return []
+
+        async def __aexit__(self, *args: object) -> None:
+            events.append("cursor-exit")
+
+    class Connection:
+        _conn = sqlite3.connect(":memory:")
+
+        def execute(self, sql: str, params: list[object]) -> Cursor:
+            del sql, params
+            return Cursor()
+
+    connection = Connection()
+
+    @asynccontextmanager
+    async def fake_connect():
+        yield connection
+
+    def record_interrupt(self: SafeSqliteInterruptCtx) -> None:
+        del self
+        events.append("interrupt")
+
+    monkeypatch.setattr(SafeSqliteInterruptCtx, "interrupt", record_interrupt)
+    adapter = SQLiteGraphAdapter(
+        db_path=tmp_db_path, settings=make_settings(sqlite_db_path=tmp_db_path)
+    )
+    monkeypatch.setattr(adapter, "_connect", fake_connect)
+    task = asyncio.create_task(
+        adapter.expand_edges(["seed"], [], limit_per_node=2, timeout_seconds=10)
+    )
+    await fetch_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events.index("interrupt") < events.index("cursor-exit")
+    connection._conn.close()
 
 
 # ---------------------------------------------------------------------------

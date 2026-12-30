@@ -311,6 +311,20 @@ async def test_backend_failure_is_reported_as_unavailable(env: Env, exc: Excepti
 
 
 @pytest.mark.asyncio
+async def test_scope_read_failure_keeps_seeds_and_reports_unavailable(env: Env) -> None:
+    seed = await _seeded(env)
+    neighbour = await env.add("neighbour")
+    await env.link(seed, neighbour)
+    env.storage.get_memories_batch = AsyncMock(side_effect=RuntimeError("storage down"))  # type: ignore[method-assign]
+
+    result = await env.orchestrator.search_graph("query", project="p")
+
+    assert result["graph"]["status"] == "unavailable"
+    assert result["degraded_sources"] == ["graph"]
+    assert seed in ids(result) and neighbour not in ids(result)
+
+
+@pytest.mark.asyncio
 async def test_adapter_without_expansion_is_reported_as_unsupported(env: Env) -> None:
     await _seeded(env)
     env.pipeline.graph_traversal.graph_adapter = object()  # type: ignore[assignment]

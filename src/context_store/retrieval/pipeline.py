@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Final, NotRequired, TypedDict, cast
 
-from context_store.models.memory import MemorySource, ScoredMemory
+from context_store.models.graph import GraphQuery, GraphResult
+from context_store.models.memory import Memory, MemorySource, ScoredMemory
 from context_store.models.search import SearchStrategy
-from context_store.retrieval.graph_traversal import GraphTraversal
+from context_store.retrieval.graph_traversal import (
+    GraphTraversal,
+    GraphUnavailableError,
+    GraphUnsupportedError,
+)
 from context_store.retrieval.keyword_search import KeywordSearch
 from context_store.retrieval.post_processor import PostProcessor
 from context_store.retrieval.query_analyzer import QueryAnalyzer
 from context_store.retrieval.result_fusion import ResultFusion
 from context_store.retrieval.vector_search import VectorSearch
-from context_store.storage.protocols import StorageAdapter
+from context_store.storage.protocols import StorageAdapter, StorageError
 
 if TYPE_CHECKING:
     from context_store.config import Settings
@@ -24,11 +29,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# グラフ探索の起点にするベクトル検索上位の件数
+GRAPH_SEED_LIMIT: Final = 3
+
+
 class RetrievalResponse(TypedDict):
     query: str
     strategy: dict[str, Any]
     results: list[dict[str, Any]]
     total_count: int
+    # 障害または時間切れで完全な候補を返せなかった検索ソース
+    degraded_sources: list[str]
+    # memory_search_graph のみ: 実際に行った探索の条件と結末
+    graph: NotRequired[dict[str, Any]]
 
 
 SearchFunc = Callable[..., Awaitable[list[ScoredMemory]]]
@@ -95,6 +108,7 @@ class RetrievalPipeline:
                 default_depth=settings.graph_max_logical_depth,
                 fanout_limit=settings.graph_fanout_limit,
                 max_physical_hops=settings.graph_max_physical_hops,
+                timeout_seconds=settings.graph_traversal_timeout_seconds,
             ),
             result_fusion=ResultFusion(),
             post_processor=PostProcessor(storage_adapter=storage),
@@ -127,6 +141,8 @@ class RetrievalPipeline:
         max_tokens: int | None = None,
         strategy: SearchStrategy | None = None,
         strict: bool = False,
+        memory_type: str | None = None,
+        graph_query: GraphQuery | None = None,
     ) -> RetrievalResponse:
         """
         統合検索を実行
@@ -137,6 +153,10 @@ class RetrievalPipeline:
             top_k: 返す結果数
             max_tokens: 最大トークン数
             strategy: 検索戦略 (None の場合は QueryAnalyzer で生成)
+            memory_type: 記憶種別フィルタ。全ソースの候補に適用する。グラフ探索の
+                途中で通過するノードの種別は問わない。
+            graph_query: 指定時は統合検索の代わりに専用のグラフ探索を行う
+                (memory_type とは併用できない)
 
         Returns:
             検索結果
@@ -164,6 +184,17 @@ class RetrievalPipeline:
                 strategy.graph_weight,
             )
 
+        if graph_query is not None:
+            if memory_type is not None or project is None:
+                raise ValueError("graph_query requires project and does not support memory_type")
+            return await self._search_graph(
+                query, project, top_k, max_tokens, strategy, graph_query
+            )
+
+        degraded: list[str] = []
+        # 種別指定のない呼び出しは従来の形を保つ
+        type_filter = {"memory_type": memory_type} if memory_type is not None else {}
+
         # ステップ 2: ベクトル検索とキーワード検索を並列実行
         vector_task = self._safe_search(
             self.vector_search.search,
@@ -171,7 +202,10 @@ class RetrievalPipeline:
             top_k,
             strategy.vector_weight,
             strict=strict,
+            source=MemorySource.VECTOR,
+            degraded=degraded,
             project=project,
+            **type_filter,
         )
         keyword_task = self._safe_search(
             self.keyword_search.search,
@@ -179,7 +213,10 @@ class RetrievalPipeline:
             top_k,
             strategy.keyword_weight,
             strict=strict,
+            source=MemorySource.KEYWORD,
+            degraded=degraded,
             project=project,
+            **type_filter,
         )
         if strict:
             # 一方が失敗しても開始済みの他方を管理外で走らせない。両方の終了を待って
@@ -207,13 +244,20 @@ class RetrievalPipeline:
                     depth=strategy.graph_depth,
                     **graph_extra,
                 )
+                if graph_result.partial is True:
+                    degraded.append(MemorySource.GRAPH.value)
                 # GraphResult のノードからメモリを取得し ScoredMemory に変換
                 if graph_result.nodes:
                     graph_memories = await self._resolve_graph_nodes(graph_result.nodes)
+                    if memory_type is not None:
+                        graph_memories = [
+                            m for m in graph_memories if m.memory.memory_type.value == memory_type
+                        ]
             except Exception as exc:
                 logger.error("Graph traversal failed: %s", exc, exc_info=True)
                 if strict:
                     raise SearchSourceError("graph") from exc
+                degraded.append(MemorySource.GRAPH.value)
                 # グラフ検索失敗時は空リストのまま続行 (degraded behavior)
 
         logger.info(
@@ -257,24 +301,151 @@ class RetrievalPipeline:
 
         return {
             "query": query,
-            "strategy": {
-                "vector_weight": strategy.vector_weight,
-                "keyword_weight": strategy.keyword_weight,
-                "graph_weight": strategy.graph_weight,
-                "graph_depth": strategy.graph_depth,
-                "time_decay_enabled": strategy.time_decay_enabled,
-            },
-            "results": [
-                {
-                    "memory_id": str(m.memory.id),
-                    "content": m.memory.content,
-                    "score": m.score,
-                    "source_type": m.memory.source_type,
-                    "metadata": m.memory.source_metadata,
-                }
-                for m in scored
-            ],
+            "strategy": self._strategy_payload(strategy),
+            "results": [self._result_payload(m, results_dict) for m in scored],
             "total_count": len(filtered),
+            "degraded_sources": sorted(set(degraded)),
+        }
+
+    async def _search_graph(
+        self,
+        query: str,
+        project: str,
+        top_k: int,
+        max_tokens: int | None,
+        strategy: SearchStrategy,
+        graph_query: GraphQuery,
+    ) -> RetrievalResponse:
+        """クエリに近い記憶を起点に、project 内のグラフだけを探索する。
+
+        起点の検索に失敗した場合は返せる結果がないため SearchSourceError を送出する。
+        グラフ側の障害では起点のみを返し、graph.status でその旨を示す。
+        """
+        try:
+            candidates = await self.vector_search.search(
+                query, top_k=GRAPH_SEED_LIMIT, project=project
+            )
+        except Exception as exc:
+            raise SearchSourceError("vector") from exc
+        seeds = [c for c in candidates if c.memory.project == project]
+        memories: dict[str, Memory] = {str(s.memory.id): s.memory for s in seeds}
+        seed_ids = list(memories)
+
+        async def keep_in_scope(node_ids: list[str]) -> set[str]:
+            # グラフのメタデータではなく、記憶本体の project を境界の根拠にする
+            found = await self.storage_adapter.get_memories_batch(node_ids)
+            in_scope = {str(m.id): m for m in found if m.project == project}
+            memories.update(in_scope)
+            return set(in_scope)
+
+        graph = GraphResult(nodes=[], edges=[], traversal_depth=0)
+        if not seed_ids:
+            status = "no_seeds"
+        else:
+            try:
+                graph = await self.graph_traversal.traverse_scoped(
+                    seed_ids, graph_query.edge_types, graph_query.depth, keep_in_scope
+                )
+                status = (
+                    "timeout" if graph.timeout else "truncated" if graph.truncated else "completed"
+                )
+            except GraphUnsupportedError:
+                status = "unsupported"
+            except GraphUnavailableError:
+                status = "unavailable"
+
+        # キーワード検索は行わないため、残る 2 ソースで重みを正規化する
+        total = strategy.vector_weight + strategy.graph_weight
+        vector_weight = strategy.vector_weight / total if total > 0 else 0.5
+        strategy = SearchStrategy(
+            vector_weight=vector_weight,
+            keyword_weight=0.0,
+            graph_weight=1.0 - vector_weight,
+            graph_depth=graph_query.depth,
+            time_decay_enabled=strategy.time_decay_enabled,
+        )
+        results_dict = {
+            MemorySource.VECTOR: seeds,
+            MemorySource.GRAPH: [
+                ScoredMemory(memory=memories[str(node["id"])], score=0.0, source=MemorySource.GRAPH)
+                for node in graph.nodes
+            ],
+        }
+        fused = self.result_fusion.fuse_multiple_sources(results_dict, strategy)
+        scored = await self.post_processor.process(
+            results=[
+                ScoredMemory(
+                    memory=memories[item["memory_id"]],
+                    score=float(item["final_score"]),
+                    source=(
+                        MemorySource.VECTOR if item["memory_id"] in seed_ids else MemorySource.GRAPH
+                    ),
+                )
+                for item in fused[:top_k]
+            ],
+            project=None,  # 起点・探索の両方で project を検証済み
+            max_tokens=max_tokens,
+        )
+
+        depths = {str(node["id"]): node["depth"] for node in graph.nodes}
+        results = []
+        for m in scored:
+            is_seed = str(m.memory.id) in seed_ids
+            results.append(
+                {
+                    **self._result_payload(m, results_dict),
+                    "role": "seed" if is_seed else "expanded",
+                    "graph_depth": 0 if is_seed else depths[str(m.memory.id)],
+                }
+            )
+        degraded = status in ("timeout", "unavailable", "unsupported")
+        return {
+            "query": query,
+            "strategy": self._strategy_payload(strategy),
+            "results": results,
+            "total_count": len(fused),
+            "degraded_sources": [MemorySource.GRAPH.value] if degraded else [],
+            "graph": {
+                "status": status,
+                "edge_types": graph_query.edge_types,
+                "depth": graph_query.depth,
+                "reached_depth": graph.traversal_depth,
+                "seed_ids": seed_ids,
+                "edges": [
+                    {"from_id": e.from_id, "to_id": e.to_id, "edge_type": e.edge_type}
+                    for e in graph.edges
+                ],
+            },
+        }
+
+    @staticmethod
+    def _strategy_payload(strategy: SearchStrategy) -> dict[str, Any]:
+        return {
+            "vector_weight": strategy.vector_weight,
+            "keyword_weight": strategy.keyword_weight,
+            "graph_weight": strategy.graph_weight,
+            "graph_depth": strategy.graph_depth,
+            "time_decay_enabled": strategy.time_decay_enabled,
+        }
+
+    @staticmethod
+    def _result_payload(
+        scored: ScoredMemory, results_dict: dict[MemorySource, list[ScoredMemory]]
+    ) -> dict[str, Any]:
+        memory = scored.memory
+        return {
+            "memory_id": str(memory.id),
+            "content": memory.content,
+            "score": scored.score,
+            "source_type": memory.source_type,
+            "metadata": memory.source_metadata,
+            "memory_type": memory.memory_type.value,
+            # 重複排除後も、この記憶を候補に挙げた全ソースを残す
+            "sources": [
+                source.value
+                for source, candidates in results_dict.items()
+                if any(c.memory.id == memory.id for c in candidates)
+            ],
         }
 
     def _filter_fused_by_project(
@@ -301,9 +472,14 @@ class RetrievalPipeline:
         weight: float,
         *,
         strict: bool = False,
+        source: MemorySource,
+        degraded: list[str],
         **kwargs: Any,
     ) -> list[ScoredMemory]:
-        """重みが 0 のソースをスキップし、例外を空リストに変換"""
+        """重みが 0 のソースをスキップし、例外を空リストに変換して degraded に記録する
+
+        指定された条件にストレージが対応していない場合は、0 件と区別するため送出する。
+        """
         if weight <= 0:
             return []
         try:
@@ -321,6 +497,9 @@ class RetrievalPipeline:
             )
             if strict:
                 raise SearchSourceError(type(e).__name__) from e
+            if isinstance(e, StorageError) and e.code == "UNSUPPORTED_FILTER":
+                raise
+            degraded.append(source.value)
             return []
 
     async def _resolve_graph_nodes(

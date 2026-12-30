@@ -42,7 +42,8 @@ When starting or advancing a task, actively invoke the `memory_search` tool acco
   - What happened in a prior session or conversation → recall **[📜 Episodic]** events.
 - **Scope by project:** Pass the local project filter, or use the credential-bound remote project as above.
 - **Search once, not on every turn:** Recall at task start and at genuine decision or error points. Do not re-search what you already recalled this session.
-- **Current behavior caveat:** in local stdio, `memory_search` returns hybrid results; the `memory_type` argument is accepted for forward compatibility but does not yet filter results, and `memory_search_graph`'s `edge_types` / `depth` currently fall back to standard hybrid search. Rely on a well-phrased `query` rather than on these filters.
+- **Filters (local stdio only):** `memory_search` accepts `memory_type` (`episodic`, `semantic` or `procedural`) and returns only that type; omit it unless you are sure which type you need. `memory_search_graph` follows only the given `edge_types`, up to `depth`.
+- **Incomplete results:** a non-empty `degraded_sources`, or a `graph.status` other than `completed` or `no_seeds`, means the search was incomplete. Report that instead of concluding that no memory exists.
 </retrieval_rules>
 
 <recall_constraints>

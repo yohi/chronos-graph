@@ -802,7 +802,8 @@ async def test_product_adapters_cannot_reach_external_backends() -> None:
 
     async def neo4j() -> None:
         async with AsyncGraphDatabase.driver(
-            "bolt://graph.production.invalid:7687", auth=("u", FAKE_SECRET)
+            "bolt://graph.production.invalid:7687",
+            auth=("u", os.getenv("TEST_NEO4J_PASSWORD", "test-only")),
         ) as driver:
             await driver.verify_connectivity()
 

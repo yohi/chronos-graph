@@ -237,6 +237,18 @@ patterns is `EPISODIC`. Such inputs may be noise (e.g. unnecessary backchannel
 utterances); apply a penalty to the default `importance_score` (for example a
 0.5 multiplier) to prevent them from dominating search results.
 
+**Memory-type contract:** The classes are exactly `episodic`, `semantic` and
+`procedural`, with the same meaning on every backend.
+
+- PostgreSQL and Supabase enforce the set with `NOT NULL` and `CHECK`
+  constraints. SQLite has `NOT NULL` only.
+- A SQLite row holding any other value (legacy or externally edited) is
+  unclassified. Never infer or backfill its type. Vector, keyword and graph
+  retrieval exclude such rows, with or without a type filter, so that one row
+  cannot fail the whole search. The stored value is left unchanged.
+- Memory type does not affect ranking, decay, consolidation or purging.
+  Type-specific or learned policy is future work and not implied here.
+
 ---
 
 ## 4. Ingestion Pipeline
@@ -479,12 +491,14 @@ Strategy selection patterns:
 
 #### Graph Traversal (Neo4j)
 
-- Seed nodes: selected from top vector-search results.
-- Edge-type filter: according to the strategy determined by Query Analyzer.
-- Depth: `SearchStrategy.graph_depth` (default 2).
+This is the graph leg of hybrid retrieval (`memory_search`):
 
-These describe the retrieval design; the exposed dedicated traversal API
-limitations are documented in §7.
+- Seed nodes: the top 3 vector-search results.
+- Edge-type filter: none; all edge types are followed.
+- Depth: `SearchStrategy.graph_depth` (default 2).
+- Project and memory-type filters apply to the nodes it returns.
+
+`memory_search_graph` uses the separate bounded traversal specified in §7.2.
 
 ### 5.4 Result Fusion
 
@@ -870,33 +884,79 @@ document it in the developer-facing docstring.
 | --- | --- | --- | --- | --- |
 | `query` | str | Yes | — | Search query |
 | `project` | str? | No | None | Project filter |
-| `memory_type` | str? | No | None | Memory-type filter (currently ignored) |
+| `memory_type` | str? | No | None | Return only this type: `episodic`, `semantic` or `procedural` |
 | `top_k` | int | No | 10 | Result count |
 | `max_tokens` | int? | No | None | Maximum result tokens |
 
 Weight vector, keyword and graph search based on query intent; fuse with RRF
 and temporal decay.
 
-**Current limitation (#377):** `memory_type` is accepted for API compatibility
-but is not connected to a RetrievalPipeline filter. A supplied value triggers
-a WARNING and does not affect results.
+**Memory-type filter:**
+
+- Omitted or None searches all types. Any other value, including an empty
+  string or different letter case, is an error raised before searching.
+- Vector and keyword search apply the filter in storage before cutting to
+  `top_k`, so better-scoring memories of another type never hide a match.
+  Graph candidates are filtered before fusion. A traversal may pass through
+  nodes of another type but never returns them.
+- No match returns an empty result. There is no fallback to another type.
+- PostgreSQL and Supabase rank typed vector searches exactly instead of using
+  the approximate HNSW index, which can miss rare types.
+- Supabase needs the `vector_search_brief_by_type` migration. Without it a
+  typed search fails with `StorageError(code="UNSUPPORTED_FILTER")`; untyped
+  search is unaffected.
+- The remote interface does not expose this argument.
+
+**Response provenance:** Each result carries `memory_type` and `sources`, the
+list of engines (`vector`, `keyword`, `graph`) that proposed it, kept after
+deduplication. `degraded_sources` lists engines that failed or timed out, so
+an empty result with an empty `degraded_sources` is a genuine zero-hit search.
 
 #### `memory_search_graph` — Graph traversal search
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `query` | str | Yes | — | Query to locate seed memories |
-| `edge_types` | list[str]? | No | None | Requested edge types |
-| `depth` | int | No | 2 | Requested traversal depth |
-| `project` | str? | No | None | Project filter; runtime requires project |
+| `edge_types` | list[str]? | No | None | Edge types to follow; None or `[]` means all |
+| `depth` | int | No | 2 | Maximum logical depth, 1 to `graph_max_logical_depth` |
+| `project` | str? | No | None | Traversal scope; required at runtime, blank values are rejected |
 
-The intended dedicated traversal follows memory relationships and returns
-relationship information.
+Follow memory relationships from the memories closest to the query.
+`GRAPH_ENABLED=true` is required; otherwise the call is an error. It never
+falls back to hybrid search.
 
-**Current limitation (#378):** `GRAPH_ENABLED=true` is required. The dedicated
-path passing `edge_types` and `depth` to GraphTraversal is unimplemented.
-Non-default supplied filters produce a WARNING and fall back to standard
-hybrid search with `top_k=5`. Do not claim the requested traversal occurred.
+- **Seeds:** the top 3 vector-search results within `project`. No LLM is used.
+  A failed seed search is an error, not an empty result.
+- **Edge types:** the names in §3.3, case-sensitive. Any other name is an
+  error. The filter applies to every hop.
+- **Direction:** edges are followed from source to target on every backend.
+- **Depth:** logical depth; `SUPERSEDES` edges do not consume it (§8). A
+  non-integer, a value below 1 or a value above `graph_max_logical_depth` is
+  an error. Each node is reported at its smallest reachable depth.
+- **Limits:** `graph_fanout_limit` edges per node (chosen in stable ID order),
+  `graph_max_physical_hops` hops, 1000 visited nodes, and
+  `graph_traversal_timeout_seconds` for the whole traversal. At most 10
+  results are returned; `total_count` counts seeds and all reached memories.
+- **Project isolation:** every node is checked against the stored memory's
+  `project` before it is visited. Memories of another project, or of none, are
+  neither returned nor traversed through, and their edges are not reported.
+- **Archived memories:** can be reached, typically through `SUPERSEDES`.
+- **Cancellation** propagates to the caller.
+
+Results use the `memory_search` fields plus `role` (`seed` or `expanded`) and
+`graph_depth`. An expanded memory has `sources: ["graph"]`. A seed has
+`"vector"`, and also `"graph"` when it was reached from another seed. The
+`graph` object reports `edge_types`, `depth`, `reached_depth`, `seed_ids`, the
+followed `edges`, and `status`:
+
+| `graph.status` | Meaning | `degraded_sources` |
+| --- | --- | --- |
+| `completed` | Traversal finished; no expanded result means no neighbor | `[]` |
+| `no_seeds` | No memory in the project to start from | `[]` |
+| `truncated` | A fanout, hop or node limit cut the traversal | `[]` |
+| `timeout` | Results found before the time limit | `["graph"]` |
+| `unavailable` | Graph backend failed; seeds only | `["graph"]` |
+| `unsupported` | Graph backend lacks bounded traversal; seeds only | `["graph"]` |
 
 #### `memory_delete` — Delete memory
 
@@ -950,7 +1010,7 @@ Graceful degradation in local mode:
 
 | Failure | Behavior |
 | --- | --- |
-| Neo4j | Skip graph search and continue with vector and keyword retrieval |
+| Neo4j | `memory_search`: continue with vector and keyword retrieval and list `graph` in `degraded_sources`. `memory_search_graph`: return seeds only with `graph.status` `unavailable` |
 | Redis | Query database directly without cache |
 | PostgreSQL | All tools report errors (primary database) |
 | SQLite | During WAL TRUNCATE or other lock contention (e.g. SQLITE_BUSY), return `StorageError(code="STORAGE_BUSY", recoverable=True)` to prompt client retry |
@@ -971,8 +1031,8 @@ class StorageAdapter(Protocol):
     async def get_memory(self, memory_id: str) -> Memory | None: ...
     async def delete_memory(self, memory_id: str) -> bool: ...
     async def update_memory(self, memory_id: str, updates: dict) -> bool: ...
-    async def vector_search(self, embedding: list[float], top_k: int) -> list[ScoredMemory]: ...
-    async def keyword_search(self, query: str, top_k: int) -> list[ScoredMemory]: ...
+    async def vector_search(self, embedding: list[float], top_k: int, project: str | None = None, memory_type: str | None = None) -> list[ScoredMemory]: ...
+    async def keyword_search(self, query: str, top_k: int, project: str | None = None, memory_type: str | None = None) -> list[ScoredMemory]: ...
     async def list_by_filter(self, filters: MemoryFilters) -> list[Memory]: ...
     async def get_vector_dimension(self) -> int | None: ...
     async def dispose(self) -> None: ...
@@ -994,6 +1054,9 @@ class GraphAdapter(Protocol):
     async def traverse(self, seed_ids: list[str], edge_types: list[str], depth: int) -> GraphResult: ...
     async def delete_node(self, memory_id: str) -> None: ...
     async def dispose(self) -> None: ...
+
+class GraphExpansionAdapter(Protocol):  # one hop of memory_search_graph; SQLite and Neo4j
+    async def expand_edges(self, node_ids: list[str], edge_types: list[str], *, limit_per_node: int, timeout_seconds: float) -> list[Edge]: ...
 ```
 
 ### 8.3 Cache Adapter Protocol
@@ -1169,7 +1232,7 @@ graph_max_logical_depth and GRAPH_MAX_PHYSICAL_HOPS to graph_max_physical_hops.
 | Parameter | Default | Role |
 | --- | --- | --- |
 | `max_depth` | 2 | Default client-requested traversal depth |
-| `graph_max_logical_depth` | 5 | Maximum client-visible logical depth; clamp larger values |
+| `graph_max_logical_depth` | 5 | Maximum client-visible logical depth; `memory_search_graph` rejects larger values, other callers are clamped |
 | `graph_max_physical_hops` | 50 | Internal maximum physical hops to prevent infinite loops during transparent SUPERSEDES resolution |
 
 > **Resolving SUPERSEDES chains:** Edges formed by append-only replacement

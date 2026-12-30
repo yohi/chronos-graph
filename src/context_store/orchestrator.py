@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any, Callable, cast
 
 from context_store.config import Settings
 from context_store.extensions.noop import NoOpActionLogger, NoOpPolicyHook, NoOpRewardSignal
-from context_store.models.memory import SourceType
+from context_store.models.graph import EDGE_TYPES, GraphQuery
+from context_store.models.memory import MemoryType, SourceType
 from context_store.models.search import SearchStrategy
 from context_store.storage.protocols import MemoryFilters
 from context_store.utils.project_normalizer import normalize_project_name
@@ -32,6 +33,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+# memory_search_graph が返す最大件数 (公開 API に件数の引数はない)
+GRAPH_SEARCH_RESULT_LIMIT = 10
 
 
 class ConfigurationError(Exception):
@@ -284,26 +289,29 @@ class Orchestrator:
             query: 検索クエリ。
             project: プロジェクトフィルタ。
             memory_type: 記憶種別フィルタ("episodic", "semantic", "procedural")。
-                現時点では RetrievalPipeline がこのパラメータをサポートしていないため
-                WARNING ログを出して無視する。将来の拡張のために受け取る。
+                None の場合は全種別を対象とする。
             top_k: 返す最大件数。
             max_tokens: 最大トークン数。
             strict: True の場合、検索ソースの障害を空結果にせず例外として伝える。
 
         Returns:
             検索結果の dict。
+
+        Raises:
+            ValueError: memory_type が未知の値の場合。
         """
         normalized_project = normalize_project_name(project)
         if project is not None and normalized_project is None:
             raise ValueError("project is required for memory_search")
 
         if memory_type is not None:
-            logger.warning(
-                "memory_type=%r が指定されましたが、現時点では RetrievalPipeline が "
-                "このパラメータをサポートしていないため無視されます。"
-                "将来の RetrievalPipeline 拡張時に有効化される予定です。",
-                memory_type,
-            )
+            try:
+                memory_type = MemoryType(memory_type).value
+            except ValueError:
+                allowed = ", ".join(t.value for t in MemoryType)
+                raise ValueError(
+                    f"Invalid memory_type: {memory_type!r}. Must be one of: {allowed}"
+                ) from None
 
         base_strategy = SearchStrategy()
         adjusted_strategy = await self.policy_hook.adjust_strategy(query, base_strategy)
@@ -315,6 +323,7 @@ class Orchestrator:
             max_tokens=max_tokens,
             strategy=adjusted_strategy,
             strict=strict,
+            memory_type=memory_type,
         )
         return result
 
@@ -325,40 +334,55 @@ class Orchestrator:
         depth: int = 2,
         project: str | None = None,
     ) -> RetrievalResponse:
-        """グラフトラバーサル検索を実行する。
+        """クエリに近い記憶を起点に、グラフを有界探索する。
 
         Args:
             query: 起点となるクエリ(ベクトル検索で起点ノードを特定)。
-            edge_types: フィルタするエッジ種別(None で全種別)。
-            depth: トラバーサル深さ。
-            project: プロジェクトフィルタ。
+            edge_types: 辿るエッジ種別(None または空リストで全種別)。
+            depth: 論理深さの上限(1 以上 graph_max_logical_depth 以下)。
+            project: 探索範囲とするプロジェクト(必須)。
 
         Returns:
-            グラフ検索結果の dict。
+            グラフ検索結果の dict。graph.status が探索の結末を示す。
 
         Raises:
-            RuntimeError: グラフが無効な場合。
+            ValueError: project がない、または edge_types / depth が不正な場合。
+            RuntimeError: グラフが無効な場合、または起点の検索に失敗した場合。
         """
-        if project is None or project == "":
+        normalized_project = normalize_project_name(project)
+        if normalized_project is None:
             raise ValueError("project is required for memory_search_graph")
+        graph_query = self._validate_graph_query(edge_types, depth)
 
         if self._graph is None:
             raise RuntimeError("グラフ機能が無効です。graph_enabled=true を設定してください。")
 
-        if edge_types or depth != 2:
-            logger.warning(
-                "グラフトラバーサル検索は現在開発中です。edge_types=%r, depth=%d は無視され、"
-                "代わりに標準の検索（top_k=5）が実行されます。",
-                edge_types,
-                depth,
-            )
-        # TODO(Phase 9): edge_types と depth を RetrievalPipeline の graph_traversal に渡す。
-        # 現時点ではベクトル検索でシードノードを特定し、グラフアダプターへの委譲は未実装。
-        normalized_project = normalize_project_name(project)
-        search_result = await self._retrieval_pipeline.search(
-            query, project=normalized_project, top_k=5
+        return await self._retrieval_pipeline.search(
+            query,
+            project=normalized_project,
+            top_k=GRAPH_SEARCH_RESULT_LIMIT,
+            graph_query=graph_query,
         )
-        return search_result
+
+    def _validate_graph_query(self, edge_types: list[str] | None, depth: int) -> GraphQuery:
+        if edge_types is not None and not isinstance(edge_types, list):
+            raise ValueError("edge_types must be a list of edge type names")
+        requested = list(dict.fromkeys(edge_types or []))
+        unknown = [t for t in requested if t not in EDGE_TYPES]
+        if unknown:
+            raise ValueError(
+                f"Invalid edge_types: {unknown!r}. Must be one of: {', '.join(sorted(EDGE_TYPES))}"
+            )
+
+        max_depth: int = (
+            self._settings.graph_max_logical_depth
+            if self._settings
+            else Settings.model_fields["graph_max_logical_depth"].default
+        )
+        # bool は int の部分型なので明示的に除外する
+        if type(depth) is not int or not 1 <= depth <= max_depth:
+            raise ValueError(f"Invalid depth: {depth!r}. Must be an integer from 1 to {max_depth}")
+        return GraphQuery(edge_types=requested, depth=depth)
 
     async def delete(self, memory_id: str) -> bool:
         """記憶を削除する。

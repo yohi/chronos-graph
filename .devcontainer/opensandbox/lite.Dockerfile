@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:22.11.0-slim AS node_source
+FROM node:22.23.4-slim AS node_source
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

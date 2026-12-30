@@ -334,6 +334,7 @@ class SupabaseStorageAdapter:
         embedding: list[float],
         top_k: int,
         project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         if not embedding:
             return []
@@ -354,9 +355,22 @@ class SupabaseStorageAdapter:
             "match_count": effective_top_k,
             "p_project": project,
         }
+        # The typed search is a separate RPC: untyped search keeps working on
+        # databases where its migration has not been applied yet.
+        rpc_name = "vector_search_brief"
+        if memory_type is not None:
+            rpc_name = "vector_search_brief_by_type"
+            params["p_memory_type"] = memory_type
         try:
-            response = await self._client.rpc("vector_search_brief", params).execute()
+            response = await self._client.rpc(rpc_name, params).execute()
         except Exception as exc:
+            if memory_type is not None and getattr(exc, "code", None) == "PGRST202":
+                raise StorageError(
+                    f"memory_type search requires the {rpc_name} function. "
+                    "Apply the pending supabase/migrations SQL.",
+                    code="UNSUPPORTED_FILTER",
+                    recoverable=False,
+                ) from exc
             raise self._map_to_storage_error(exc) from exc
 
         results: list[ScoredMemory] = []
@@ -367,7 +381,11 @@ class SupabaseStorageAdapter:
         return results
 
     async def keyword_search(
-        self, query: str, top_k: int, project: str | None = None
+        self,
+        query: str,
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         if not query.strip():
             return []
@@ -382,6 +400,8 @@ class SupabaseStorageAdapter:
         )
         if project is not None:
             builder = builder.eq("project", project)
+        if memory_type is not None:
+            builder = builder.eq("memory_type", memory_type)
         try:
             response = await builder.execute()
         except Exception as exc:

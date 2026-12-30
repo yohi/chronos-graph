@@ -256,14 +256,37 @@ class PostgresStorageAdapter:
         return str(status) == "UPDATE 1"
 
     async def vector_search(
-        self, embedding: list[float], top_k: int, project: str | None = None
+        self,
+        embedding: list[float],
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Search by cosine similarity using pgvector <=> operator."""
         embedding_str = _embedding_to_pg(embedding)
         if embedding_str is None:
             return []
 
-        if project is not None:
+        params: tuple[Any, ...]
+        if memory_type is not None:
+            # An HNSW scan filters only after picking its approximate neighbours,
+            # which can drop every row of a rare type. Filter first, then rank exactly.
+            sql = """
+                WITH candidates AS MATERIALIZED (
+                    SELECT id, embedding <=> $1::vector AS distance
+                    FROM memories
+                    WHERE archived_at IS NULL AND embedding IS NOT NULL
+                      AND memory_type = $3
+                      AND ($4::text IS NULL OR project = $4)
+                )
+                SELECT m.*, 1 - c.distance AS score
+                FROM candidates c
+                JOIN memories m ON m.id = c.id
+                ORDER BY c.distance, m.id
+                LIMIT $2
+            """
+            params = (embedding_str, top_k, memory_type, project)
+        elif project is not None:
             sql = """
                 SELECT *, 1 - (embedding <=> $1::vector) AS score
                 FROM memories
@@ -280,7 +303,7 @@ class PostgresStorageAdapter:
                 ORDER BY embedding <=> $1::vector
                 LIMIT $2
             """
-            params = (embedding_str, top_k)  # type: ignore[assignment]
+            params = (embedding_str, top_k)
 
         async with self._pool.acquire() as conn:
             records = await conn.fetch(sql, *params)
@@ -295,30 +318,23 @@ class PostgresStorageAdapter:
         ]
 
     async def keyword_search(
-        self, query: str, top_k: int, project: str | None = None
+        self,
+        query: str,
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Full-text keyword search using pg_bigm LIKE."""
-        like_query = f"%{query}%"
-
-        if project is not None:
-            sql = """
-                SELECT *, 1.0 AS score
-                FROM memories
-                WHERE archived_at IS NULL
-                  AND content LIKE $1
-                  AND project = $3
-                LIMIT $2
-            """
-            params = (like_query, top_k, project)
-        else:
-            sql = """
-                SELECT *, 1.0 AS score
-                FROM memories
-                WHERE archived_at IS NULL
-                  AND content LIKE $1
-                LIMIT $2
-            """
-            params = (like_query, top_k)  # type: ignore[assignment]
+        params = (f"%{query}%", top_k, project, memory_type)
+        sql = """
+            SELECT *, 1.0 AS score
+            FROM memories
+            WHERE archived_at IS NULL
+              AND content LIKE $1
+              AND ($3::text IS NULL OR project = $3)
+              AND ($4::text IS NULL OR memory_type = $4)
+            LIMIT $2
+        """
 
         async with self._pool.acquire() as conn:
             records = await conn.fetch(sql, *params)

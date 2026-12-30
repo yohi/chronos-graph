@@ -77,20 +77,10 @@ jobs:
           if-no-files-found: error
 
   trivy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with:
-          persist-credentials: false
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@c07df6fec6fa692e6fd1200d50aaa1fdd66f03c8
-        with:
-          scan-type: config
-          hide-progress: false
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
+    permissions:
+      contents: read
+      security-events: write
+    uses: yohi/.github/.github/workflows/common-trivy.yml@3fe70c7af4072423d9b1ffda574d3fedfedff91e
 
   codecov-python:
     needs: test

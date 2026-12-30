@@ -209,9 +209,61 @@ class Neo4jGraphAdapter:
                         )
         except Exception as exc:
             logger.warning("Neo4j traverse failed (degraded): %s", exc)
-            return GraphResult(nodes=[], edges=[], traversal_depth=depth)
+            return GraphResult(
+                nodes=[],
+                edges=[],
+                traversal_depth=depth,
+                partial=True,
+                timeout=isinstance(exc, TimeoutError),
+            )
 
         return GraphResult(nodes=nodes, edges=edges, traversal_depth=depth)
+
+    async def expand_edges(
+        self,
+        node_ids: list[str],
+        edge_types: list[str],
+        *,
+        limit_per_node: int,
+        timeout_seconds: float,
+    ) -> list[Edge]:
+        """Return bounded outgoing edges for one traversal hop.
+
+        Unlike ``traverse`` this raises on failure, so that callers can tell a
+        broken backend from a node without neighbours.
+        """
+        import neo4j
+
+        cypher = """
+            UNWIND $node_ids AS node_id
+            CALL {
+                WITH node_id
+                MATCH (a:Memory {id: node_id})-[r]->(b:Memory)
+                WHERE a.id <> b.id
+                  AND (size($edge_types) = 0 OR type(r) IN $edge_types)
+                RETURN b.id AS to_id, type(r) AS edge_type, properties(r) AS properties
+                ORDER BY to_id, edge_type
+                LIMIT $limit_per_node
+            }
+            RETURN node_id AS from_id, to_id, edge_type, properties
+            ORDER BY from_id, to_id, edge_type
+        """
+        async with self._session(access_mode=neo4j.READ_ACCESS) as session:
+            result = await session.run(
+                neo4j.Query(cypher, timeout=timeout_seconds),
+                node_ids=node_ids,
+                edge_types=edge_types,
+                limit_per_node=limit_per_node,
+            )
+            return [
+                Edge(
+                    from_id=record["from_id"],
+                    to_id=record["to_id"],
+                    edge_type=record["edge_type"],
+                    properties=dict(record["properties"]),
+                )
+                async for record in result
+            ]
 
     async def delete_node(self, memory_id: str) -> None:
         """Delete a node and all its incident edges."""

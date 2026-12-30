@@ -85,14 +85,22 @@ class ReadOnlyNoOpStorageAdapter:
         raise NotImplementedError("ReadOnlyNoOpStorageAdapter does not support writes")
 
     async def vector_search(
-        self, embedding: list[float], top_k: int, project: str | None = None
+        self,
+        embedding: list[float],
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list["ScoredMemory"]:
         raise NotImplementedError(
             "ReadOnlyNoOpStorageAdapter: vector_search not implemented (Phase 6)"
         )
 
     async def keyword_search(
-        self, query: str, top_k: int, project: str | None = None
+        self,
+        query: str,
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list["ScoredMemory"]:
         raise NotImplementedError(
             "ReadOnlyNoOpStorageAdapter: keyword_search not implemented (Phase 6)"

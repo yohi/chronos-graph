@@ -31,6 +31,7 @@ class VectorSearch:
         query: str,
         top_k: int | None = None,
         project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """
         ベクトル検索を実行
@@ -39,6 +40,7 @@ class VectorSearch:
             query: クエリテキスト
             top_k: 返す結果の数(Noneの場合はデフォルト値)
             project: プロジェクトフィルタ
+            memory_type: 記憶種別フィルタ (None は全種別)
 
         Returns:
             ScoredMemory のリスト
@@ -54,6 +56,8 @@ class VectorSearch:
             embedding=embedding,
             top_k=top_k,
             project=project,
+            # 種別指定のない呼び出しは従来の形を保つ
+            **({"memory_type": memory_type} if memory_type is not None else {}),
         )
 
         return results

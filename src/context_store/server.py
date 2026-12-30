@@ -311,9 +311,9 @@ class ChronosServer:
 
         Args:
             query: 起点となるクエリ。
-            edge_types: フィルタするエッジ種別。
-            depth: トラバーサル深さ。
-            project: プロジェクトフィルタ。
+            edge_types: 辿るエッジ種別(省略または空で全種別)。
+            depth: 論理深さの上限(1 以上)。
+            project: 探索範囲とするプロジェクト(必須)。
 
         Returns:
             グラフ検索結果の JSON 文字列。
@@ -498,6 +498,7 @@ async def memory_search(
         query: 検索クエリ。
         project: プロジェクトフィルタ。
         memory_type: 記憶種別フィルタ("episodic", "semantic", "procedural")。
+            省略時は全種別。それ以外の値はエラー。
         top_k: 返す最大件数。
         max_tokens: 最大トークン数。
     """
@@ -522,9 +523,9 @@ async def memory_search_graph(
 
     Args:
         query: 起点となるクエリ。
-        edge_types: フィルタするエッジ種別。
-        depth: トラバーサル深さ。
-        project: プロジェクトフィルタ。
+        edge_types: 辿るエッジ種別(省略または空で全種別)。未知の種別はエラー。
+        depth: 論理深さの上限(1 以上、GRAPH_MAX_LOGICAL_DEPTH 以下)。
+        project: 探索範囲とするプロジェクト(必須)。
     """
     normalized_project = normalize_project_name(project)
     return await _server.memory_search_graph(

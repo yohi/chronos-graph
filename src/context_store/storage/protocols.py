@@ -83,15 +83,29 @@ class StorageAdapter(Protocol):
         ...
 
     async def vector_search(
-        self, embedding: list[float], top_k: int, project: str | None = None
+        self,
+        embedding: list[float],
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
-        """Search by embedding similarity. Returns top_k results sorted by score."""
+        """Search by embedding similarity. Returns top_k results sorted by score.
+
+        ``memory_type`` MUST be applied before ``top_k`` is cut, so that matching
+        rows are never hidden by better-scoring rows of another type.
+        """
         ...
 
     async def keyword_search(
-        self, query: str, top_k: int, project: str | None = None
+        self,
+        query: str,
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Full-text keyword search. Returns top_k results sorted by score.
+
+        ``memory_type`` MUST be applied before ``top_k`` is cut.
 
         Note: query sanitization (e.g., escaping wildcard characters for
         ILIKE-based backends) is the caller's responsibility, per Spec 5.5.
@@ -207,6 +221,31 @@ class GraphAdapter(Protocol):
 
     async def dispose(self) -> None:
         """Release all resources held by this adapter."""
+        ...
+
+
+@runtime_checkable
+class GraphExpansionAdapter(Protocol):
+    """One-hop primitive behind the bounded traversal of ``memory_search_graph``.
+
+    Kept separate from ``GraphAdapter`` so a backend that lacks it is reported
+    as unsupported instead of silently answering with different semantics.
+    """
+
+    async def expand_edges(
+        self,
+        node_ids: list[str],
+        edge_types: list[str],
+        *,
+        limit_per_node: int,
+        timeout_seconds: float,
+    ) -> list[Edge]:
+        """Return the outgoing edges of ``node_ids``, excluding self-loops.
+
+        ``edge_types`` is an allow-list; an empty list means all types. At most
+        ``limit_per_node`` edges per source node are returned, in a stable order
+        (``to_id``, then ``edge_type``). Failures MUST be raised, not swallowed.
+        """
         ...
 
 

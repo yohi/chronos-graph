@@ -471,6 +471,62 @@ class SQLiteGraphAdapter:
         return res
 
     # ------------------------------------------------------------------
+    # GraphExpansionAdapter: expand_edges
+    # ------------------------------------------------------------------
+
+    async def expand_edges(
+        self,
+        node_ids: list[str],
+        edge_types: list[str],
+        *,
+        limit_per_node: int,
+        timeout_seconds: float,
+    ) -> list[Edge]:
+        """Return bounded outgoing edges for one traversal hop.
+
+        Raises ``TimeoutError`` after ``timeout_seconds``. The running query is
+        interrupted on timeout and on cancellation.
+        """
+        type_filter = f"AND edge_type IN ({','.join('?' * len(edge_types))})" if edge_types else ""
+        edges: list[Edge] = []
+        async with self._connect() as conn:
+            ctx = SafeSqliteInterruptCtx(conn._conn)  # type: ignore[arg-type]
+            async with ctx:
+                try:
+                    async with asyncio.timeout(timeout_seconds):
+                        # Chunk to respect SQLite's parameter limit (~999)
+                        for i in range(0, len(node_ids), 900):
+                            chunk = node_ids[i : i + 900]
+                            sql = f"""
+                                SELECT from_id, to_id, edge_type, props FROM (
+                                    SELECT *, ROW_NUMBER() OVER (
+                                        PARTITION BY from_id ORDER BY to_id, edge_type
+                                    ) AS position
+                                    FROM memory_edges
+                                    WHERE from_id IN ({",".join("?" * len(chunk))})
+                                      AND from_id <> to_id {type_filter}
+                                )
+                                WHERE position <= ?
+                                ORDER BY from_id, position
+                            """  # noqa: S608
+                            params = [*chunk, *edge_types, limit_per_node]
+                            async with conn.execute(sql, params) as cursor:
+                                rows = await cursor.fetchall()
+                            edges.extend(
+                                Edge(
+                                    from_id=row["from_id"],
+                                    to_id=row["to_id"],
+                                    edge_type=row["edge_type"],
+                                    properties=json.loads(row["props"] or "{}"),
+                                )
+                                for row in rows
+                            )
+                except (TimeoutError, asyncio.CancelledError):
+                    ctx.interrupt()
+                    raise
+        return edges
+
+    # ------------------------------------------------------------------
     # GraphAdapter: delete_node
     # ------------------------------------------------------------------
 

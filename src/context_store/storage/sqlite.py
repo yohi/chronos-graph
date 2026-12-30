@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import struct
@@ -23,6 +24,8 @@ from context_store.storage.postgres_helpers import _json_default
 from context_store.storage.protocols import ALLOWED_SORT_COLUMNS, MemoryFilters, StorageError
 from context_store.sync.outbox_writer import OutboxWriter
 from context_store.utils.stale_lock import StaleAwareFileLock
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # sqlite-vec integration
@@ -111,6 +114,24 @@ def _dt_to_str(dt: datetime | None) -> str | None:
     if dt is None:
         return None
     return dt.astimezone(timezone.utc).isoformat()
+
+
+_KNOWN_MEMORY_TYPES = frozenset(t.value for t in MemoryType)
+
+
+def _search_filter(project: str | None, memory_type: str | None) -> tuple[str, list[Any]]:
+    """検索候補 (memories m) に LIMIT 前で適用する条件とパラメータを返す。
+
+    SQLite の memory_type には CHECK 制約がない。未知の種別を持つ旧形式の行は
+    分類を推測せず検索対象から外し、1 行のために検索全体が失敗するのを防ぐ。
+    """
+    types = [memory_type] if memory_type is not None else [t.value for t in MemoryType]
+    conditions = ["m.archived_at IS NULL", f"m.memory_type IN ({', '.join('?' * len(types))})"]
+    params: list[Any] = list(types)
+    if project is not None:
+        conditions.append("m.project = ?")
+        params.append(project)
+    return " AND ".join(conditions), params
 
 
 def _row_to_memory(row: dict[str, Any], embedding: list[float] | None = None) -> Memory:
@@ -475,6 +496,11 @@ class SQLiteStorageAdapter:
                         row_dict = dict(row)
                         emb_blob = row_dict.pop("embedding", None)
                         emb = decode_embedding(bytes(emb_blob)) if emb_blob else []
+                        if row_dict["memory_type"] not in _KNOWN_MEMORY_TYPES:
+                            logger.warning(
+                                "Skipping memory %s: unrecognised memory_type", row_dict["id"]
+                            )
+                            continue
                         all_found[row_dict["id"]] = _row_to_memory(row_dict, emb)
                 except aiosqlite.OperationalError as exc:
                     _raise_if_locked(exc)
@@ -714,7 +740,11 @@ class SQLiteStorageAdapter:
     # ------------------------------------------------------------------
 
     async def vector_search(
-        self, embedding: list[float], top_k: int, project: str | None = None
+        self,
+        embedding: list[float],
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Search by cosine similarity via sqlite-vec."""
         if not embedding:
@@ -729,29 +759,17 @@ class SQLiteStorageAdapter:
         async with self._db() as conn:
             try:
                 # Use vec_distance_cosine for similarity scoring
-                if project is not None:
-                    sql = """
-                        SELECT m.*, me.embedding,
-                               (1.0 - vec_distance_cosine(me.embedding, ?)) AS score
-                        FROM memories m
-                        JOIN memory_embeddings me ON me.memory_id = m.id
-                        WHERE m.archived_at IS NULL
-                          AND m.project = ?
-                        ORDER BY score DESC
-                        LIMIT ?
-                    """
-                    params: tuple[Any, ...] = (query_blob, project, top_k)
-                else:
-                    sql = """
-                        SELECT m.*, me.embedding,
-                               (1.0 - vec_distance_cosine(me.embedding, ?)) AS score
-                        FROM memories m
-                        JOIN memory_embeddings me ON me.memory_id = m.id
-                        WHERE m.archived_at IS NULL
-                        ORDER BY score DESC
-                        LIMIT ?
-                    """
-                    params = (query_blob, top_k)
+                filter_sql, filter_params = _search_filter(project, memory_type)
+                sql = f"""
+                    SELECT m.*, me.embedding,
+                           (1.0 - vec_distance_cosine(me.embedding, ?)) AS score
+                    FROM memories m
+                    JOIN memory_embeddings me ON me.memory_id = m.id
+                    WHERE {filter_sql}
+                    ORDER BY score DESC
+                    LIMIT ?
+                """  # noqa: S608
+                params: tuple[Any, ...] = (query_blob, *filter_params, top_k)
 
                 async with conn.execute(sql, params) as cursor:
                     rows = await cursor.fetchall()
@@ -776,7 +794,11 @@ class SQLiteStorageAdapter:
     # ------------------------------------------------------------------
 
     async def keyword_search(
-        self, query: str, top_k: int, project: str | None = None
+        self,
+        query: str,
+        top_k: int,
+        project: str | None = None,
+        memory_type: str | None = None,
     ) -> list[ScoredMemory]:
         """Full-text search using FTS5.
 
@@ -791,61 +813,34 @@ class SQLiteStorageAdapter:
 
         async with self._db() as conn:
             try:
+                filter_sql, filter_params = _search_filter(project, memory_type)
                 # 空クエリ / 空白のみは「すべてマッチ」として扱う (Postgres との互換性)
                 if not tokens:
-                    if project is not None:
-                        sql = """
-                            SELECT m.*, me.embedding, 1.0 AS score
-                            FROM memories m
-                            LEFT JOIN memory_embeddings me ON me.memory_id = m.id
-                            WHERE m.archived_at IS NULL
-                              AND m.content LIKE '%%'
-                              AND m.project = ?
-                            ORDER BY m.created_at DESC, m.id DESC
-                            LIMIT ?
-                        """
-                        params_kw: tuple[Any, ...] = (project, top_k)
-                    else:
-                        sql = """
-                            SELECT m.*, me.embedding, 1.0 AS score
-                            FROM memories m
-                            LEFT JOIN memory_embeddings me ON me.memory_id = m.id
-                            WHERE m.archived_at IS NULL
-                              AND m.content LIKE '%%'
-                            ORDER BY m.created_at DESC, m.id DESC
-                            LIMIT ?
-                        """
-                        params_kw = (top_k,)
+                    sql = f"""
+                        SELECT m.*, me.embedding, 1.0 AS score
+                        FROM memories m
+                        LEFT JOIN memory_embeddings me ON me.memory_id = m.id
+                        WHERE {filter_sql}
+                        ORDER BY m.created_at DESC, m.id DESC
+                        LIMIT ?
+                    """  # noqa: S608
+                    params_kw: tuple[Any, ...] = (*filter_params, top_k)
                 else:
                     # 各トークンを個別にクォートし、内部のダブルクォートをエスケープ。
                     # これにより FTS5 特殊文字がトークン内でエスケープされつつ、
                     # トークン間は暗黙 AND として扱われる。
                     fts_query = " ".join('"' + t.replace('"', '""') + '"' for t in tokens)
-                    if project is not None:
-                        sql = """
-                            SELECT m.*, me.embedding, (-bm25(memories_fts)) AS score
-                            FROM memories_fts f
-                            JOIN memories m ON m.rowid = f.rowid
-                            LEFT JOIN memory_embeddings me ON me.memory_id = m.id
-                            WHERE memories_fts MATCH ?
-                              AND m.archived_at IS NULL
-                              AND m.project = ?
-                            ORDER BY score DESC
-                            LIMIT ?
-                        """
-                        params_kw = (fts_query, project, top_k)
-                    else:
-                        sql = """
-                            SELECT m.*, me.embedding, (-bm25(memories_fts)) AS score
-                            FROM memories_fts f
-                            JOIN memories m ON m.rowid = f.rowid
-                            LEFT JOIN memory_embeddings me ON me.memory_id = m.id
-                            WHERE memories_fts MATCH ?
-                              AND m.archived_at IS NULL
-                            ORDER BY score DESC
-                            LIMIT ?
-                        """
-                        params_kw = (fts_query, top_k)
+                    sql = f"""
+                        SELECT m.*, me.embedding, (-bm25(memories_fts)) AS score
+                        FROM memories_fts f
+                        JOIN memories m ON m.rowid = f.rowid
+                        LEFT JOIN memory_embeddings me ON me.memory_id = m.id
+                        WHERE memories_fts MATCH ?
+                          AND {filter_sql}
+                        ORDER BY score DESC
+                        LIMIT ?
+                    """  # noqa: S608
+                    params_kw = (fts_query, *filter_params, top_k)
 
                 async with conn.execute(sql, params_kw) as cursor:
                     rows = await cursor.fetchall()

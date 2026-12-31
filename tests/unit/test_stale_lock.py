@@ -29,8 +29,9 @@ def test_held_lock_is_never_taken_over_however_old_the_file_is(tmp_path):
         ten_hours_ago = time.time() - 36_000
         os.utime(lock_path, (ten_hours_ago, ten_hours_ago))
 
+        contender = StaleAwareFileLock(lock_path)
         with pytest.raises(filelock.Timeout):
-            StaleAwareFileLock(lock_path).acquire(timeout=0.3)
+            contender.acquire(timeout=0.3)
     finally:
         holder.release()
 
@@ -52,8 +53,9 @@ def test_lock_of_a_killed_process_can_be_acquired(tmp_path):
     try:
         assert child.stdout is not None
         assert child.stdout.readline().strip() == "held"
+        contender = StaleAwareFileLock(lock_path)
         with pytest.raises(filelock.Timeout):
-            StaleAwareFileLock(lock_path).acquire(timeout=0.3)
+            contender.acquire(timeout=0.3)
     finally:
         child.kill()
         child.wait(timeout=10)
@@ -69,7 +71,8 @@ def test_lock_held_through_filelock_is_respected(tmp_path):
     real_lock = filelock.FileLock(str(lock_path), timeout=5)
     real_lock.acquire()
     try:
+        contender = StaleAwareFileLock(lock_path)
         with pytest.raises(filelock.Timeout):
-            StaleAwareFileLock(lock_path).acquire(timeout=0.1)
+            contender.acquire(timeout=0.1)
     finally:
         real_lock.release()

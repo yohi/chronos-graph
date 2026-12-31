@@ -27,7 +27,7 @@ differs from the stored schema will raise a `ConfigurationError` or
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |
 | `SQLITE_DB_PATH` | `~/.context-store/memories.db` | No | Path to the SQLite database file. |
-| `STALE_LOCK_TIMEOUT_SECONDS` | `600` | No | Multi-process concurrency control timeout. |
+| `STALE_LOCK_TIMEOUT_SECONDS` | `600` | No | Age after which the cleanup lock stored in the database can be taken over. Lock files are never removed by age; see the [Migration Guide](migration.md). |
 | `SQLITE_MAX_CONCURRENT_CONNECTIONS` | `5` | No | Maximum concurrent SQLite connections. |
 | `SQLITE_MAX_QUEUED_REQUESTS` | `20` | No | Maximum queued SQLite requests. |
 | `SQLITE_ACQUIRE_TIMEOUT` | `2.0` | No | Connection acquire timeout in seconds. |

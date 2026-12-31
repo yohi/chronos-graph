@@ -76,3 +76,16 @@ def test_lock_held_through_filelock_is_respected(tmp_path):
             contender.acquire(timeout=0.1)
     finally:
         real_lock.release()
+
+
+def test_acquire_refreshes_the_lock_file_time(tmp_path):
+    """Releases up to 3.4.1 delete a lock file older than 600s, even while it is held."""
+    lock_path = tmp_path / "test.lock"
+    with StaleAwareFileLock(lock_path):
+        pass
+    if lock_path.exists():  # some platforms delete the file on release
+        ten_hours_ago = time.time() - 36_000
+        os.utime(lock_path, (ten_hours_ago, ten_hours_ago))
+
+    with StaleAwareFileLock(lock_path):
+        assert time.time() - lock_path.stat().st_mtime < 60

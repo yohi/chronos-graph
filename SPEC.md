@@ -657,17 +657,38 @@ process holds it, skip immediately to avoid unnecessary DB access. The
 SQLite lock is `<database file>.lifecycle.lock`; backends without a database
 file use `lifecycle.lock` in the directory of `SQLITE_DB_PATH`.
 
-**Mandatory crash recovery:**
-A process killed while holding the lock (e.g. SIGKILL) must not starve later
-cleanups. Rely on an OS lock that the kernel releases when the process exits
-(fcntl/flock, or the Windows equivalent), so a leftover lock file is harmless.
-On filesystems without flock, rely on filelock's marker-based fallback, which
-checks whether the holder is still alive.
+**Crash recovery with native OS locks (mandatory):**
+A process killed while holding a native OS lock (flock, or the Windows
+equivalent) must not starve later runs. The kernel releases the lock when the
+process exits, so a leftover lock file is harmless.
 
-Never delete or break a lock file based on its age: a live holder does not
-refresh it, so removal lets a second process lock the same path.
-`STALE_LOCK_TIMEOUT_SECONDS` applies only to the persisted DB state described
-below, not to the lock file.
+**Recovery limits of the fallback lock:**
+`filelock` switches to a marker file only where `flock` reports `ENOSYS`; other
+locking errors are raised. A leftover marker is reclaimed automatically only
+when its owner ran under the same hostname and PID namespace and is provably
+gone (the process exited, or its PID was reused). It is not reclaimed when the
+hostname or PID namespace differs (including a restarted container), when a
+live PID cannot be told apart from the owner, or when the marker is empty.
+`filelock` does reclaim a non-empty, unparsable marker after it stays unchanged
+for 2 seconds.
+
+When the owner cannot be proven gone, the lock is not acquired: cleanup is
+skipped (debug log only) and schema migration fails after
+`SQLITE_ACQUIRE_TIMEOUT`. Manual recovery requires stopping every process that
+shares the volume, on all hosts and containers, confirming that none is
+running, and then deleting that lock file only.
+
+Never delete or break a lock file based on its age: the file time says nothing
+about whether the holder is alive. `STALE_LOCK_TIMEOUT_SECONDS` applies only to
+the persisted DB state described below, not to the lock file.
+
+**Mixed versions are not supported:**
+Releases up to 3.4.1 delete `<database file>.lock` once it is older than their
+stale timeout, even while a newer process holds it, and lock cleanup through
+`.lifecycle.lock` in the working directory. Never run them against the same
+SQLite database as a newer release; follow the switch and rollback procedure in
+[docs/migration.md](docs/migration.md). The database-side cleanup lock is an
+additional safeguard and does not make mixed operation safe.
 
 Wrap subsequent database operations in `try...finally` after OS lock
 acquisition, releasing it on normal completion or exceptions. This assumes an

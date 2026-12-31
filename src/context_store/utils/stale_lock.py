@@ -1,17 +1,18 @@
 """
-StaleAwareFileLock: filelock wrapper that recovers from stale lock files.
+StaleAwareFileLock: cross-process file lock that survives crashed holders.
 
-Problem: If a process dies while holding a file lock, the lock file remains.
-Subsequent processes wait indefinitely or fail to acquire.
+Recovery from a dead holder is left to the operating system: the kernel drops
+the lock when the process exits, so a leftover lock file does not block anyone.
+On filesystems without flock, filelock falls back to a marker-based lock and
+checks the holder itself.
 
-Solution: Check the lock file's mtime. If it's older than stale_timeout_seconds,
-force-delete the file and retry acquisition.
+Never delete a lock file because it looks old. A live holder does not refresh
+the file, so deleting it lets a second process lock the same path.
 """
 
 from __future__ import annotations
 
 import logging
-import time
 from pathlib import Path
 
 import filelock
@@ -20,59 +21,17 @@ logger = logging.getLogger(__name__)
 
 
 class StaleAwareFileLock:
-    """
-    File lock that automatically removes stale lock files.
+    """Exclusive file lock with a bounded wait."""
 
-    A lock file is considered stale if its mtime is older than
-    stale_timeout_seconds (default: from config, 600s).
-    """
-
-    def __init__(
-        self,
-        lock_path: str | Path,
-        timeout: float = 10.0,
-        stale_timeout_seconds: int = 600,
-    ) -> None:
+    def __init__(self, lock_path: str | Path, timeout: float = 10.0) -> None:
         self._lock_path = Path(lock_path)
         self._timeout = timeout
-        self._stale_timeout = stale_timeout_seconds
-        self._lock = filelock.FileLock(str(lock_path), timeout=0)
-
-    def _is_stale(self) -> bool:
-        """Check if lock file exists and is older than stale_timeout."""
-        try:
-            mtime = self._lock_path.stat().st_mtime
-            age = time.time() - mtime
-            return age > self._stale_timeout
-        except FileNotFoundError:
-            return False
-
-    def _force_remove(self) -> None:
-        """Force-remove a stale lock file."""
-        try:
-            self._lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        self._lock = filelock.FileLock(str(lock_path))
 
     def acquire(self, timeout: float | None = None) -> None:
-        """Acquire the lock, removing stale files if needed."""
+        """Acquire the lock, raising ``filelock.Timeout`` if the wait runs out."""
         effective_timeout = timeout if timeout is not None else self._timeout
-        deadline = time.monotonic() + effective_timeout
-
-        while time.monotonic() < deadline:
-            # Remove stale lock if present
-            if self._is_stale():
-                self._force_remove()
-                # Re-create the lock object pointing to same path
-                self._lock = filelock.FileLock(str(self._lock_path), timeout=0)
-
-            try:
-                self._lock.acquire(timeout=0)
-                return  # Success
-            except filelock.Timeout:
-                time.sleep(0.05)
-
-        raise filelock.Timeout(str(self._lock_path))
+        self._lock.acquire(timeout=effective_timeout, poll_interval=0.05)
 
     def release(self) -> None:
         """Release the lock."""

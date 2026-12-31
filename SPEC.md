@@ -655,22 +655,17 @@ e.g. Python's filelock. Create a dedicated lock file (e.g. `cleanup.lock`) in
 the DB file's directory. Attempt acquisition before cleanup. If another
 process holds it, skip immediately to avoid unnecessary DB access.
 
-**Mandatory stale-lock recovery:**
-Using filelock alone may leave a stale lock file after a process is forcibly
-terminated (e.g. SIGKILL), depending on the filesystem/environment, risking
-permanent cleanup starvation. Provide a dedicated lock manager such as
-`StaleAwareFileLock` wrapping filelock. Before acquiring, check mtime; when
-older than the configured expiration (e.g. 10 minutes,
-`STALE_LOCK_TIMEOUT_SECONDS`), support safe removal/reacquisition assuming
-the previous process crashed. Prevent TOCTOU races when multiple processes
-detect/remove/reacquire a stale lock:
+**Mandatory crash recovery:**
+A process killed while holding the lock (e.g. SIGKILL) must not starve later
+cleanups. Rely on an OS lock that the kernel releases when the process exits
+(fcntl/flock, or the Windows equivalent), so a leftover lock file is harmless.
+On filesystems without flock, rely on filelock's marker-based fallback, which
+checks whether the holder is still alive.
 
-1. Handle `FileNotFoundError` during removal safely (continue if another
-   process already removed it).
-2. Account for another process acquiring between removal and
-   `filelock.acquire()`: revalidate mtime or created file after acquisition
-   to confirm the acquired lock is new and legitimate, or immediately rely on
-   filelock's atomic acquire after deletion.
+Never delete or break a lock file based on its age: a live holder does not
+refresh it, so removal lets a second process lock the same path.
+`STALE_LOCK_TIMEOUT_SECONDS` applies only to the persisted DB state described
+below, not to the lock file.
 
 Wrap subsequent database operations in `try...finally` after OS lock
 acquisition, releasing it on normal completion or exceptions. This assumes an
@@ -1696,7 +1691,7 @@ DECAY_HALF_LIFE_DAYS=30
 ARCHIVE_THRESHOLD=0.05
 CONSOLIDATION_THRESHOLD=0.85
 PURGE_RETENTION_DAYS=90
-STALE_LOCK_TIMEOUT_SECONDS=600  # 10 minutes; stale filelock auto-recovery threshold
+STALE_LOCK_TIMEOUT_SECONDS=600  # 10 minutes; stale DB cleanup-state recovery threshold
 
 # === Ingestion & Hook ===
 CHRONOS_INGESTION_MODE=selective    # selective | all

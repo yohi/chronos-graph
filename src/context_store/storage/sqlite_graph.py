@@ -82,7 +82,6 @@ class SQLiteGraphAdapter:
             lock = StaleAwareFileLock(
                 f"{self._db_path}.lock",
                 timeout=self._settings.sqlite_acquire_timeout,
-                stale_timeout_seconds=self._settings.stale_lock_timeout_seconds,
             )
 
             loop = asyncio.get_running_loop()

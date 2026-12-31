@@ -1,4 +1,0 @@
-# filelock: ReadWriteLock の脆弱性。本リポジトリは FileLock しか使わないため影響を受けない。
-# 修正版(4.2.1 以降)は utils/stale_lock.py の排他を壊すため、上げられない。
-# stale_lock.py を直して filelock の上限を外すときに、この行も削除する。
-CVE-2026-112940

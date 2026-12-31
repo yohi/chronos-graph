@@ -219,7 +219,6 @@ class SQLiteStorageAdapter:
                 lock = StaleAwareFileLock(
                     f"{db_path}.lock",
                     timeout=settings.sqlite_acquire_timeout,
-                    stale_timeout_seconds=settings.stale_lock_timeout_seconds,
                 )
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(adapter._lock_executor, lock.acquire)

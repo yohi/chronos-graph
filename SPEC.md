@@ -664,19 +664,25 @@ process exits, so a leftover lock file is harmless.
 
 **Recovery limits of the fallback lock:**
 `filelock` switches to a marker file only where `flock` reports `ENOSYS`; other
-locking errors are raised. A leftover marker is reclaimed automatically only
-when its owner ran under the same hostname and PID namespace and is provably
-gone (the process exited, or its PID was reused). It is not reclaimed when the
-hostname or PID namespace differs (including a restarted container), when a
-live PID cannot be told apart from the owner, or when the marker is empty.
-`filelock` does reclaim a non-empty, unparsable marker after it stays unchanged
-for 2 seconds.
+locking errors are raised. Reclaiming a leftover marker also needs an atomic
+name exchange, available on Linux and macOS when the filesystem accepts it.
+Without it (the filesystem rejects the exchange, or the platform has no such
+call), no leftover marker is reclaimed, whatever its owner or content: every
+attempt times out until manual recovery.
 
-When the owner cannot be proven gone, the lock is not acquired: cleanup is
-skipped (debug log only) and schema migration fails after
-`SQLITE_ACQUIRE_TIMEOUT`. Manual recovery requires stopping every process that
-shares the volume, on all hosts and containers, confirming that none is
-running, and then deleting that lock file only.
+Where the exchange works, a leftover marker is reclaimed automatically when its
+owner ran under the same hostname and PID namespace and is provably gone (the
+process exited, or its PID was reused). It is not reclaimed when the hostname or
+PID namespace differs (including a restarted container), when a live PID cannot
+be told apart from the owner, or when the marker is empty. `filelock` also
+reclaims a non-empty, unparsable marker after it stays unchanged for 2 seconds.
+These limits describe `filelock` 4.7.0, the locked version.
+
+When a marker is not reclaimed, the lock is not acquired: cleanup is skipped
+(debug log only) and schema migration fails after `SQLITE_ACQUIRE_TIMEOUT`.
+Manual recovery requires stopping every process that shares the volume, on all
+hosts and containers, confirming that none is running, and then deleting that
+lock file only.
 
 Never delete or break a lock file based on its age: the file time says nothing
 about whether the holder is alive. `STALE_LOCK_TIMEOUT_SECONDS` applies only to

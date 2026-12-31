@@ -32,9 +32,14 @@ none is running, then start the older version.
 | Lifecycle cleanup (SQLite) | `.lifecycle.lock` in the working directory | `<database file>.lifecycle.lock` |
 | Lifecycle cleanup (other backends, in-memory database) | `.lifecycle.lock` in the working directory | `lifecycle.lock` in the directory of `SQLITE_DB_PATH` |
 
-Lock files may remain after release. Never delete one unless you have confirmed
-that no process holds it. This includes a `.lifecycle.lock` left behind by an
-older release: remove it only after every older process is stopped.
+Lock files may remain after release. Before deleting one, stop every process
+that uses the database, on all hosts and containers, and confirm that none is
+running.
+
+A `.lifecycle.lock` left by an older release belongs to a directory, not to a
+database. Before deleting it, stop every older process that can reach that
+directory, whichever database it uses, on all hosts and containers, and confirm
+that none is running.
 
 On filesystems without `flock`, a lock left by a crashed process may need
 manual recovery. See the recovery limits in [SPEC.md](../SPEC.md).

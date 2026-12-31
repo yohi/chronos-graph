@@ -92,5 +92,5 @@ frontend/test-results/
 # superpowers
 .superpowers
 
-# filelock は解放後もロックファイルを残す
+# LifecycleManager を lock_path の指定なしで使うテストが残す
 .lifecycle.lock

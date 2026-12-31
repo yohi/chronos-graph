@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import logging
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from context_store.config import Settings
@@ -582,6 +583,20 @@ class Orchestrator:
 # ---------------------------------------------------------------------------
 
 
+def _lifecycle_lock_path(settings: Settings) -> str:
+    """Return where the lifecycle cleanup lock lives (never the working directory).
+
+    A SQLite database gets its own lock next to it. Other backends and in-memory
+    databases have no file, so they share one lock in the data directory.
+    """
+    db_path = settings.sqlite_db_path
+    if db_path == ":memory:":
+        db_path = str(Settings.model_fields["sqlite_db_path"].default)
+    elif settings.storage_backend == "sqlite":
+        return f"{Path(db_path).expanduser()}.lifecycle.lock"
+    return str(Path(db_path).expanduser().parent / "lifecycle.lock")
+
+
 async def create_orchestrator(
     settings: "Settings",
     action_logger: "ActionLogger | None" = None,
@@ -682,6 +697,7 @@ async def create_orchestrator(
             storage=storage,
             task_registry=task_registry,
             settings=settings,
+            lock_path=_lifecycle_lock_path(settings),
         )
 
         # BatchProcessor 組み立て(task_registry は LifecycleManager と共有)

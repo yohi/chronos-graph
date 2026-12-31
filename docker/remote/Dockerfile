@@ -49,7 +49,7 @@ ENV PATH=/app/.venv/bin:$PATH \
     SQLITE_DB_PATH=/data/memories.db \
     REMOTE_CREDENTIALS_FILE=/run/chronos/credentials/registry.json
 USER 10001:10001
-# LifecycleManager writes its relative lock file (.lifecycle.lock) in the working directory.
+# Run from the data volume so that any relative path lands somewhere writable.
 WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8765

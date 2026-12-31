@@ -653,7 +653,9 @@ Prevent simultaneous cleanup by multiple agents using the same SQLite DB
 and resulting lock contention (SQLITE_BUSY, etc.) with OS-level file locking,
 e.g. Python's filelock. Create a dedicated lock file (e.g. `cleanup.lock`) in
 the DB file's directory. Attempt acquisition before cleanup. If another
-process holds it, skip immediately to avoid unnecessary DB access.
+process holds it, skip immediately to avoid unnecessary DB access. The
+SQLite lock is `<database file>.lifecycle.lock`; backends without a database
+file use `lifecycle.lock` in the directory of `SQLITE_DB_PATH`.
 
 **Mandatory crash recovery:**
 A process killed while holding the lock (e.g. SIGKILL) must not starve later

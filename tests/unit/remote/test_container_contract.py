@@ -105,6 +105,6 @@ def test_compose_credentials_directory_mount(service: dict[str, Any]) -> None:
 
 
 def test_runtime_workdir_is_writable_data(dockerfile: str) -> None:
-    # LifecycleManager は相対パス ".lifecycle.lock" を使う。読み取り専用ルートでは失敗する。
+    # 相対パスで書き出すものがあっても、読み取り専用ルートで失敗しないようにする。
     final_stage = dockerfile.rsplit("\nFROM ", 1)[1]
     assert re.search(r"^WORKDIR /data$", final_stage, flags=re.MULTILINE)

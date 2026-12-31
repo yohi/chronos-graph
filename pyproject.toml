@@ -16,7 +16,9 @@ dependencies = [
     "sqlite-vec>=0.1.0",
     "tenacity>=8.0.0",
     "tiktoken>=0.6.0",
-    "filelock>=3.13.0",
+    # 3.29.5 以降は解放してもロックファイルが残り、StaleAwareFileLock の排他が崩れる。
+    # 上限を外す前に utils/stale_lock.py を直すこと。
+    "filelock>=3.13.0,<3.29.5",
     "sse-starlette>=2.1.0",
     "pyyaml>=6.0",
     "redis>=7.4.0",
@@ -183,5 +185,4 @@ dev = [
     "pytest-benchmark>=4.0.0",
     "pytest-cov>=5.0.0",
     "ruff>=0.4.0",
-    "semgrep>=1.70.0",
 ]

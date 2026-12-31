@@ -76,6 +76,8 @@ jobs:
           path: ${{ runner.temp }}/coverage-report
           if-no-files-found: error
 
+  # common-trivy は SARIF 出力で severity の指定が効かず、全深刻度で失敗する。
+  # yohi/.github 側が limit-severities-for-sarif に対応したら、呼び出しに戻す。
   trivy:
     runs-on: ubuntu-latest
     steps:
@@ -83,14 +85,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@c07df6fec6fa692e6fd1200d50aaa1fdd66f03c8
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          scan-type: config
-          hide-progress: false
-          format: table
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
           exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
+          format: table
 
   codecov-python:
     needs: test

@@ -44,7 +44,7 @@ jobs:
         run: uv run --locked --extra all pytest tests/unit tests/test_chronos_shared -v --cov=src/context_store --cov-report=xml
         env:
           OPENAI_API_KEY: sk-dummy-key-for-ci-validation
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 20
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1

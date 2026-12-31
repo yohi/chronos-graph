@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 import time
 
 import filelock
@@ -7,65 +9,83 @@ import pytest
 from context_store.utils.stale_lock import StaleAwareFileLock
 
 
-def test_normal_acquisition(tmp_path):
-    """Normal lock acquisition works."""
+def test_released_lock_can_be_acquired_again(tmp_path):
+    """Release hands the lock over, whether or not the file stays on disk."""
     lock_path = tmp_path / "test.lock"
-    lock = StaleAwareFileLock(lock_path, stale_timeout_seconds=600)
-    with lock:
-        assert lock._lock_path.exists()
-    assert not lock._lock_path.exists()
+    with StaleAwareFileLock(lock_path):
+        pass
+
+    other = StaleAwareFileLock(lock_path)
+    other.acquire(timeout=0.3)
+    other.release()
 
 
-def test_stale_lock_recovery(tmp_path):
-    """Stale lock file is removed and re-acquired."""
+def test_held_lock_is_never_taken_over_however_old_the_file_is(tmp_path):
+    """A live holder keeps the lock even after the lock file looks ancient."""
     lock_path = tmp_path / "test.lock"
+    holder = StaleAwareFileLock(lock_path)
+    holder.acquire()
+    try:
+        ten_hours_ago = time.time() - 36_000
+        os.utime(lock_path, (ten_hours_ago, ten_hours_ago))
 
-    # Create a fake stale lock file with old mtime
-    lock_path.write_text("fake lock")
-    old_time = time.time() - 700  # 700 seconds ago
-    os.utime(lock_path, (old_time, old_time))
+        contender = StaleAwareFileLock(lock_path)
+        with pytest.raises(filelock.Timeout):
+            contender.acquire(timeout=0.3)
+    finally:
+        holder.release()
 
-    # Should remove stale file and acquire successfully
-    lock = StaleAwareFileLock(lock_path, stale_timeout_seconds=600)
-    lock.acquire(timeout=2.0)
+
+def test_lock_of_a_killed_process_can_be_acquired(tmp_path):
+    """A crashed holder does not block the next process."""
+    lock_path = tmp_path / "test.lock"
+    script = (
+        "import sys, time\n"
+        "from context_store.utils.stale_lock import StaleAwareFileLock\n"
+        "lock = StaleAwareFileLock(sys.argv[1])\n"  # keep a reference: GC releases
+        "lock.acquire()\n"
+        "print('held', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    child = subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", script, str(lock_path)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "held"
+        contender = StaleAwareFileLock(lock_path)
+        with pytest.raises(filelock.Timeout):
+            contender.acquire(timeout=0.3)
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    lock = StaleAwareFileLock(lock_path)
+    lock.acquire(timeout=5.0)
     lock.release()
 
 
-def test_fresh_lock_not_removed(tmp_path):
-    """Fresh lock file is not treated as stale."""
+def test_lock_held_through_filelock_is_respected(tmp_path):
+    """The wrapper excludes, and is excluded by, a plain FileLock."""
     lock_path = tmp_path / "test.lock"
-
-    # Acquire a real lock (fresh)
     real_lock = filelock.FileLock(str(lock_path), timeout=5)
     real_lock.acquire()
-
     try:
-        # Our lock should NOT remove the fresh lock (would raise Timeout)
-        our_lock = StaleAwareFileLock(lock_path, stale_timeout_seconds=600)
+        contender = StaleAwareFileLock(lock_path)
         with pytest.raises(filelock.Timeout):
-            our_lock.acquire(timeout=0.1)
+            contender.acquire(timeout=0.1)
     finally:
         real_lock.release()
 
 
-def test_idle_lock_file_does_not_allow_double_acquisition(tmp_path):
-    """A lock file left behind by an earlier use must not let two holders in."""
+def test_acquire_refreshes_the_lock_file_time(tmp_path):
+    """Releases up to 3.4.1 delete a lock file older than 600s, even while it is held."""
     lock_path = tmp_path / "test.lock"
-    stale_timeout = 600
-
-    with StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout):
+    with StaleAwareFileLock(lock_path):
         pass
-    if lock_path.exists():
-        # Age the leftover file to just under the stale threshold.
-        almost_stale = time.time() - (stale_timeout - 1)
-        os.utime(lock_path, (almost_stale, almost_stale))
+    if lock_path.exists():  # some platforms delete the file on release
+        ten_hours_ago = time.time() - 36_000
+        os.utime(lock_path, (ten_hours_ago, ten_hours_ago))
 
-    holder = StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout)
-    holder.acquire()
-    try:
-        time.sleep(1.5)
-        other = StaleAwareFileLock(lock_path, stale_timeout_seconds=stale_timeout)
-        with pytest.raises(filelock.Timeout):
-            other.acquire(timeout=0.3)
-    finally:
-        holder.release()
+    with StaleAwareFileLock(lock_path):
+        assert time.time() - lock_path.stat().st_mtime < 60

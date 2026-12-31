@@ -4,6 +4,48 @@ This document describes how to migrate between ChronosGraph versions.
 
 ---
 
+## Upgrading from 3.4.1 or earlier (SQLite lock files)
+
+> [!IMPORTANT]
+> Releases up to 3.4.1 and later releases must not run against the same SQLite
+> database at the same time. An older process can delete `<database file>.lock`
+> while a newer one holds it, so both acquire the lock. The database-side
+> cleanup lock is an additional safeguard and does not make this safe.
+
+### Switching versions
+
+1. Stop every ChronosGraph process that uses the database: all hosts,
+   containers, agents and the dashboard. A rolling upgrade is not supported.
+2. Confirm that none is still running. Check each host, for example with `ps`;
+   on Linux, `fuser <database file>` lists local processes that still have the
+   database open.
+3. Start the new version.
+
+To roll back, do the same in reverse: stop every newer process, confirm that
+none is running, then start the older version.
+
+### Lock files
+
+| Lock | Up to 3.4.1 | Later releases |
+| --- | --- | --- |
+| Schema migration | `<database file>.lock` | `<database file>.lock` |
+| Lifecycle cleanup (SQLite) | `.lifecycle.lock` in the working directory | `<database file>.lifecycle.lock` |
+| Lifecycle cleanup (other backends, in-memory database) | `.lifecycle.lock` in the working directory | `lifecycle.lock` in the directory of `SQLITE_DB_PATH` |
+
+Lock files may remain after release. Before deleting one, stop every process
+that uses the database, on all hosts and containers, and confirm that none is
+running.
+
+A `.lifecycle.lock` left by an older release belongs to a directory, not to a
+database. Before deleting it, stop every older process that can reach that
+directory, whichever database it uses, on all hosts and containers, and confirm
+that none is running.
+
+On filesystems without `flock`, a lock left by a crashed process may need
+manual recovery. See the recovery limits in [SPEC.md](../SPEC.md).
+
+---
+
 ## Embedding Dimension Change (1024 → 768)
 
 ChronosGraph changed its default/recommended embedding dimension from **1024**

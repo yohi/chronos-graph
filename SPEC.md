@@ -653,24 +653,48 @@ Prevent simultaneous cleanup by multiple agents using the same SQLite DB
 and resulting lock contention (SQLITE_BUSY, etc.) with OS-level file locking,
 e.g. Python's filelock. Create a dedicated lock file (e.g. `cleanup.lock`) in
 the DB file's directory. Attempt acquisition before cleanup. If another
-process holds it, skip immediately to avoid unnecessary DB access.
+process holds it, skip immediately to avoid unnecessary DB access. The
+SQLite lock is `<database file>.lifecycle.lock`; backends without a database
+file use `lifecycle.lock` in the directory of `SQLITE_DB_PATH`.
 
-**Mandatory stale-lock recovery:**
-Using filelock alone may leave a stale lock file after a process is forcibly
-terminated (e.g. SIGKILL), depending on the filesystem/environment, risking
-permanent cleanup starvation. Provide a dedicated lock manager such as
-`StaleAwareFileLock` wrapping filelock. Before acquiring, check mtime; when
-older than the configured expiration (e.g. 10 minutes,
-`STALE_LOCK_TIMEOUT_SECONDS`), support safe removal/reacquisition assuming
-the previous process crashed. Prevent TOCTOU races when multiple processes
-detect/remove/reacquire a stale lock:
+**Crash recovery with native OS locks (mandatory):**
+A process killed while holding a native OS lock (flock, or the Windows
+equivalent) must not starve later runs. The kernel releases the lock when the
+process exits, so a leftover lock file is harmless.
 
-1. Handle `FileNotFoundError` during removal safely (continue if another
-   process already removed it).
-2. Account for another process acquiring between removal and
-   `filelock.acquire()`: revalidate mtime or created file after acquisition
-   to confirm the acquired lock is new and legitimate, or immediately rely on
-   filelock's atomic acquire after deletion.
+**Recovery limits of the fallback lock:**
+`filelock` switches to a marker file only where `flock` reports `ENOSYS`; other
+locking errors are raised. Reclaiming a leftover marker also needs an atomic
+name exchange, available on Linux and macOS when the filesystem accepts it.
+Without it (the filesystem rejects the exchange, or the platform has no such
+call), no leftover marker is reclaimed, whatever its owner or content: every
+attempt times out until manual recovery.
+
+Where the exchange works, a leftover marker is reclaimed automatically when its
+owner ran under the same hostname and PID namespace and is provably gone (the
+process exited, or its PID was reused). It is not reclaimed when the hostname or
+PID namespace differs (including a restarted container), when a live PID cannot
+be told apart from the owner, or when the marker is empty. `filelock` also
+reclaims a non-empty, unparsable marker after it stays unchanged for 2 seconds.
+These limits describe `filelock` 4.7.0, the locked version.
+
+When a marker is not reclaimed, the lock is not acquired: cleanup is skipped
+(debug log only) and schema migration fails after `SQLITE_ACQUIRE_TIMEOUT`.
+Manual recovery requires stopping every process that shares the volume, on all
+hosts and containers, confirming that none is running, and then deleting that
+lock file only.
+
+Never delete or break a lock file based on its age: the file time says nothing
+about whether the holder is alive. `STALE_LOCK_TIMEOUT_SECONDS` applies only to
+the persisted DB state described below, not to the lock file.
+
+**Mixed versions are not supported:**
+Releases up to 3.4.1 delete `<database file>.lock` once it is older than their
+stale timeout, even while a newer process holds it, and lock cleanup through
+`.lifecycle.lock` in the working directory. Never run them against the same
+SQLite database as a newer release; follow the switch and rollback procedure in
+[docs/migration.md](docs/migration.md). The database-side cleanup lock is an
+additional safeguard and does not make mixed operation safe.
 
 Wrap subsequent database operations in `try...finally` after OS lock
 acquisition, releasing it on normal completion or exceptions. This assumes an
@@ -1696,7 +1720,7 @@ DECAY_HALF_LIFE_DAYS=30
 ARCHIVE_THRESHOLD=0.05
 CONSOLIDATION_THRESHOLD=0.85
 PURGE_RETENTION_DAYS=90
-STALE_LOCK_TIMEOUT_SECONDS=600  # 10 minutes; stale filelock auto-recovery threshold
+STALE_LOCK_TIMEOUT_SECONDS=600  # 10 minutes; stale DB cleanup-state recovery threshold
 
 # === Ingestion & Hook ===
 CHRONOS_INGESTION_MODE=selective    # selective | all

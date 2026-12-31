@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.1](https://github.com/yohi/chronos-graph/compare/v3.4.0...v3.4.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* filelock の上限指定と脆弱性のある依存関係の更新 ([#402](https://github.com/yohi/chronos-graph/issues/402)) ([e4ac7ec](https://github.com/yohi/chronos-graph/commit/e4ac7ec18417da6c625bcb61095eeb69808f61d8))
+
 ## [3.4.0](https://github.com/yohi/chronos-graph/compare/v3.3.1...v3.4.0) (2026-12-30)
 
 

@@ -606,7 +606,7 @@ wheels = [
 
 [[package]]
 name = "context-store-mcp"
-version = "3.4.1"
+version = "3.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },

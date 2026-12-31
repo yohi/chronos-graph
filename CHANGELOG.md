@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.2](https://github.com/yohi/chronos-graph/compare/v3.4.1...v3.4.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* 保持中のロックが奪われる不具合を修正し filelock の上限を外す ([#406](https://github.com/yohi/chronos-graph/issues/406)) ([5a8286b](https://github.com/yohi/chronos-graph/commit/5a8286b91de98d3b2500bf05731cbe854543871b))
+
 ## [3.4.1](https://github.com/yohi/chronos-graph/compare/v3.4.0...v3.4.1) (2026-12-31)
 
 
